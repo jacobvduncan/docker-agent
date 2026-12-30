@@ -1,7 +1,9 @@
 package bedrock
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	smithydocument "github.com/aws/smithy-go/document"
 
 	"github.com/docker/docker-agent/pkg/chat"
 )
@@ -139,12 +142,16 @@ func replayNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
 }
 
 // recoveredNativeBlocks rebuilds msg's own recorded blocks in their original
-// order when its reasoning is unchanged, taking text, tool names and arguments
-// from msg. Runtime transforms (sanitized tool names, redacted arguments)
-// change only those, so the signed and redacted reasoning stays valid. ok is
-// false when the reasoning changed, the tool calls no longer line up, or the
-// state is from a format this build cannot read.
-func recoveredNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
+// order, taking text, tool names and arguments from msg. Runtime transforms
+// (sanitized tool names, redacted arguments) change only those, so the signed
+// and redacted reasoning stays valid. ok is false when the tool calls no longer
+// line up, the state is from a format this build cannot read, or the reasoning
+// changed and keepReasoning is false.
+//
+// keepReasoning replays the recorded reasoning even when the flattened copy was
+// rewritten (e.g. by redact_secrets): the API requires it in the active tool
+// loop, and it goes back only to the provider that produced it.
+func recoveredNativeBlocks(msg *chat.Message, keepReasoning bool) ([]types.ContentBlock, bool) {
 	state := msg.ProviderState
 	if !msg.HasOwnRawContent(providerName) || state.Version > chat.ProviderStateVersion {
 		return nil, false
@@ -178,7 +185,7 @@ func recoveredNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
 			call++
 		}
 	}
-	if call != len(msg.ToolCalls) || reasoning.String() != msg.ReasoningContent {
+	if call != len(msg.ToolCalls) || (!keepReasoning && reasoning.String() != msg.ReasoningContent) {
 		return nil, false
 	}
 	// The visible text may have been rewritten as a whole: keep it in the first
@@ -248,14 +255,14 @@ func toContentBlocks(blocks []nativeBlock) ([]types.ContentBlock, bool) {
 			out = append(out, &types.ContentBlockMemberText{Value: b.Text})
 		case "tool_use":
 			var input map[string]any
-			if err := json.Unmarshal(b.Input, &input); err != nil {
+			if err := decodeJSON(b.Input, &input); err != nil {
 				return nil, false
 			}
 			if input == nil {
 				input = map[string]any{}
 			}
 			out = append(out, &types.ContentBlockMemberToolUse{
-				Value: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: document.NewLazyDocument(input)},
+				Value: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: toolInputDocument(input)},
 			})
 		default:
 			return nil, false
@@ -296,14 +303,14 @@ func sameJSON(arguments string, input json.RawMessage) bool {
 		arguments = "{}"
 	}
 	var a, b any
-	if json.Unmarshal([]byte(arguments), &a) != nil || json.Unmarshal(input, &b) != nil {
+	if decodeJSON([]byte(arguments), &a) != nil || decodeJSON(input, &b) != nil {
 		return false
 	}
 	return reflect.DeepEqual(a, b)
 }
 
 // checkReplayableThinking refuses a thinking request whose active tool loop
-// holds an assistant turn whose reasoning changed since it was recorded: the
+// holds an assistant turn that no longer maps onto its recorded blocks: the
 // API requires that turn's signed thinking, which can no longer be replayed.
 func checkReplayableThinking(model string, thinks bool, messages []chat.Message) error {
 	if !thinks {
@@ -317,9 +324,43 @@ func checkReplayableThinking(model string, thinks bool, messages []chat.Message)
 		if _, ok := replayNativeBlocks(msg); ok {
 			continue
 		}
-		if _, ok := recoveredNativeBlocks(msg); !ok {
-			return fmt.Errorf("%s: the thinking of an assistant turn in the current tool loop changed after it was recorded and cannot be replayed; start a new user turn to continue", model)
+		if _, ok := recoveredNativeBlocks(msg, true); !ok {
+			return fmt.Errorf("%s: an assistant turn in the current tool loop changed after it was recorded and its thinking cannot be replayed; start a new user turn to continue", model)
 		}
 	}
 	return nil
+}
+
+// decodeJSON is json.Unmarshal keeping numbers as json.Number, so integers
+// above 2^53 are not rounded.
+func decodeJSON(data []byte, v any) error {
+	if !json.Valid(data) {
+		return errors.New("invalid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(v)
+}
+
+// toolInputDocument builds the document for a decoded tool_use input.
+func toolInputDocument(input map[string]any) document.Interface {
+	return document.NewLazyDocument(documentValue(input))
+}
+
+// documentValue replaces each json.Number with the SDK's number type: the
+// document encoder would send a json.Number as a string.
+func documentValue(v any) any {
+	switch v := v.(type) {
+	case json.Number:
+		return smithydocument.Number(v)
+	case map[string]any:
+		for k, e := range v {
+			v[k] = documentValue(e)
+		}
+	case []any:
+		for i, e := range v {
+			v[i] = documentValue(e)
+		}
+	}
+	return v
 }

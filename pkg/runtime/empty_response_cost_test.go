@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -29,17 +30,24 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 		reasoning string
 		finish    chat.FinishReason
 		unpriced  bool
+		zeroUsage bool
+		free      bool
 	}{
 		{name: "empty", finish: chat.FinishReasonStop},
 		{name: "whitespace", content: " \n\t", finish: chat.FinishReasonStop},
 		{name: "reasoning only", reasoning: "Still thinking", finish: chat.FinishReasonLength},
 		{name: "refusal", finish: chat.FinishReasonRefusal},
 		{name: "unpriced", finish: chat.FinishReasonStop, unpriced: true},
+		{name: "unpriced with zero usage", finish: chat.FinishReasonStop, unpriced: true, zeroUsage: true},
+		{name: "explicitly free", finish: chat.FinishReasonStop, free: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			usage := &chat.Usage{InputTokens: 100, OutputTokens: 50, CachedInputTokens: 20, CacheWriteTokens: 10, ReasoningTokens: 40}
+			if tt.zeroUsage {
+				usage = &chat.Usage{}
+			}
 			stream := newStreamBuilder().AddContent(tt.content).AddReasoning(tt.reasoning).Build()
 			stream.responses = append(stream.responses, chat.MessageStreamResponse{
 				Choices: []chat.MessageStreamChoice{{FinishReason: tt.finish}},
@@ -55,6 +63,10 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 			t.Cleanup(func() { assert.NoError(t, store.Close()) })
 			var modelStore ModelStore = mockModelStoreWithCost{cost: modelsdev.Cost{Input: 2, Output: 4, CacheRead: 1, CacheWrite: 5}}
 			wantCost := 0.00047
+			if tt.free {
+				modelStore = mockModelStoreWithCost{cost: modelsdev.Cost{}}
+				wantCost = 0
+			}
 			if tt.unpriced {
 				modelStore = mockModelStore{}
 				wantCost = 0
@@ -65,7 +77,7 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 			)
 			require.NoError(t, err)
 			var hookInput *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-empty-cost",
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-empty-cost",
 				func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 					snapshot := *in
 					hookInput = &snapshot
@@ -121,8 +133,10 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 				assert.Equal(t, message.Message, messages[1].Message)
 				assert.Equal(t, message.AgentName, messages[1].AgentName)
 				assert.InDelta(t, wantCost, s.TotalCost(), 1e-9)
-				for _, prompt := range s.GetMessages(root) {
-					assert.NotEqual(t, chat.MessageRoleAssistant, prompt.Role, "empty responses must never be replayed to providers")
+				assert.Equal(t, tt.unpriced, messages[1].Message.Unpriced)
+				assert.Equal(t, tt.unpriced, s.HasUnpricedUsage())
+				for _, msg := range prompt.Messages(s, root) {
+					assert.NotEqual(t, chat.MessageRoleAssistant, msg.Role, "empty responses must never be replayed to providers")
 				}
 			}
 			summaries, err := reopened.GetSessionSummaries(t.Context())
@@ -180,7 +194,7 @@ func TestDelegationRetainsOutputAfterBilledEmptyStop(t *testing.T) {
 				require.Empty(t, result.ErrMsg)
 				assert.Equal(t, "task result", result.Result)
 			} else {
-				result, err := rt.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
+				result, err := rt.delegation.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
 					SubSessionConfig:   SubSessionConfig{AgentName: "worker", Task: "do the task", ToolsApproved: true},
 					SwitchCurrentAgent: true,
 				})

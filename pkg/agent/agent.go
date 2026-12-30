@@ -66,6 +66,7 @@ type Agent struct {
 	evaluators                map[string]evaluator.Evaluator
 	cache                     *cache.Cache
 	workingDirFactory         func(context.Context, string) (*Agent, error)
+	toolsetConfigs            []latest.Toolset
 	structuredOutput          *latest.StructuredOutput
 	// structuredOutputTool lazily compiles the tool-mode output tool once
 	// per agent (sync.OnceValues over structuredoutput.New); nil when the
@@ -487,6 +488,12 @@ func (a *Agent) StructuredOutputTool() (*structuredoutput.OutputTool, error) {
 	return a.structuredOutputTool()
 }
 
+// ToolsetConfigs returns the configs of the toolsets the agent and its fork
+// skills load, as the team loader resolved them.
+func (a *Agent) ToolsetConfigs() []latest.Toolset {
+	return a.toolsetConfigs
+}
+
 // Cache returns the response cache configured for this agent, or nil when
 // caching is disabled.
 func (a *Agent) Cache() *cache.Cache {
@@ -521,6 +528,12 @@ func (a *Agent) ToolsWithCatalog(ctx context.Context) ([]tools.Tool, error) {
 // toolset startup such as RAG file indexing.
 func (a *Agent) StartedTools(ctx context.Context) ([]tools.Tool, error) {
 	return a.collectTools(ctx, false)
+}
+
+// StartedToolsWithCatalog is StartedTools plus the catalogs, as in
+// ToolsWithCatalog.
+func (a *Agent) StartedToolsWithCatalog(ctx context.Context) ([]tools.Tool, error) {
+	return a.collectTools(ctx, true)
 }
 
 // collectTools gathers tools from all started toolsets plus static tools.

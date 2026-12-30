@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,11 +34,13 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -88,10 +91,6 @@ func (f *fakeRuntime) ResumeElicitation(_ context.Context, _ tools.ElicitationAc
 	return nil
 }
 
-// OnElicitationRequest is a no-op: DeleteSession/BatchDeleteSessions call it
-// (with nil) on server-owned runtimes to silence the manager's sink.
-func (f *fakeRuntime) OnElicitationRequest(func(runtime.Event)) {}
-
 func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event)) {}
 
 func (f *fakeRuntime) CurrentAgentName(context.Context) string { return "root" }
@@ -133,10 +132,6 @@ func (s *delayedTitleStream) Recv() (chat.MessageStreamResponse, error) {
 }
 
 func (s *delayedTitleStream) Close() {}
-
-// SupportsModelSwitching reports false by default. Tests that exercise
-// the /models endpoints embed fakeRuntime and override this.
-func (f *fakeRuntime) SupportsModelSwitching() bool { return false }
 
 func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Runtime) *SessionManager {
 	t.Helper()
@@ -260,8 +255,7 @@ func assertSessionStreamingUnlocked(t *testing.T, sm *SessionManager, sessionID 
 	runtimeSession, ok := sm.runtimeSessions.Load(sessionID)
 	require.True(t, ok)
 	synctest.Wait()
-	require.True(t, runtimeSession.streaming.TryLock(), "session must no longer be streaming")
-	runtimeSession.streaming.Unlock()
+	require.True(t, runtimeSession.state.probeStreamIdle(), "session must no longer be streaming")
 }
 
 // TestRunSession_ConcurrentRequestReturnsErrSessionBusy verifies that a
@@ -910,6 +904,123 @@ func TestFollowUpSession_IdempotencyKeyDedupes(t *testing.T) {
 		"the deduplicated follow-up must be delivered exactly once")
 }
 
+type forkTitleStore struct {
+	session.Store
+
+	summaryErr   error
+	summaryCalls int
+	fullCalls    int
+	summaries    []session.Summary
+}
+
+func (store *forkTitleStore) GetSessionSummaries(ctx context.Context) ([]session.Summary, error) {
+	store.summaryCalls++
+	if store.summaryErr != nil {
+		return nil, store.summaryErr
+	}
+	summaries, err := store.Store.GetSessionSummaries(ctx)
+	store.summaries = summaries
+	return summaries, err
+}
+
+func (store *forkTitleStore) GetSessions(ctx context.Context) ([]*session.Session, error) {
+	store.fullCalls++
+	return store.Store.GetSessions(ctx)
+}
+
+func TestForkSession_SiblingTitles(t *testing.T) {
+	t.Parallel()
+
+	db, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, tc := range []struct {
+		name          string
+		store         session.Store
+		summaryErr    error
+		wantFullCalls int
+	}{
+		{name: "in-memory", store: session.NewInMemorySessionStore()},
+		{name: "sqlite", store: db},
+		{name: "unsupported", store: session.NewInMemorySessionStore(), summaryErr: runtime.ErrUnsupported, wantFullCalls: 1},
+		{name: "wrapped unsupported", store: session.NewInMemorySessionStore(), summaryErr: fmt.Errorf("summaries: %w", runtime.ErrUnsupported), wantFullCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := &forkTitleStore{Store: tc.store, summaryErr: tc.summaryErr}
+			parent := session.New(session.WithTitle("Board"), session.WithUserMessage("first"))
+			parent.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "answer"}))
+			parent.AddMessage(session.UserMessage("second"))
+			sibling := session.New(session.WithTitle("Board (fork 2)"), session.WithUserMessage("first"))
+			child := session.New(session.WithParentID(parent.ID), session.WithTitle("Board (fork 3)"))
+			require.NoError(t, store.AddSession(ctx, parent))
+			require.NoError(t, store.AddSession(ctx, sibling))
+			require.NoError(t, store.AddSession(ctx, child))
+
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			forked, err := sm.ForkSession(ctx, parent.ID, 1)
+			require.NoError(t, err)
+			assert.Equal(t, 1, store.summaryCalls)
+			assert.Equal(t, tc.wantFullCalls, store.fullCalls)
+			if _, ok := tc.store.(*session.InMemorySessionStore); ok && tc.summaryErr == nil {
+				require.Len(t, store.summaries, 2)
+				for _, summary := range store.summaries {
+					assert.Zero(t, summary.NumMessages, "fork naming should skip counting in-memory messages")
+				}
+				listing, err := tc.store.GetSessionSummaries(ctx)
+				require.NoError(t, err)
+				require.Len(t, listing, 3)
+				for _, summary := range listing {
+					assert.Positive(t, summary.NumMessages, "regular listings still count messages")
+				}
+			}
+			assert.Equal(t, "Board (fork 3)", forked.Title)
+			messages := forked.GetAllMessages()
+			require.Len(t, messages, 2)
+			assert.Equal(t, "first", messages[0].Message.Content)
+			assert.Equal(t, "answer", messages[1].Message.Content)
+		})
+	}
+}
+
+func TestForkSession_SummaryError(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &forkTitleStore{Store: session.NewInMemorySessionStore(), summaryErr: errors.New("read failed")}
+	parent := session.New(session.WithTitle("Board"), session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, parent))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+	forked, err := sm.ForkSession(ctx, parent.ID, 0)
+	require.ErrorIs(t, err, store.summaryErr)
+	assert.Nil(t, forked)
+	assert.Equal(t, 1, store.summaryCalls)
+	assert.Zero(t, store.fullCalls)
+	summaries, err := store.Store.GetSessionSummaries(ctx)
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+	assert.Equal(t, parent.ID, summaries[0].ID)
+}
+
+func TestForkSession_UntitledParent(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	parent := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, parent))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+	forked, err := sm.ForkSession(ctx, parent.ID, 0)
+	require.NoError(t, err)
+	assert.Empty(t, forked.Title)
+	assert.Equal(t, 1, forked.TitleState().AutoTitleTurn(false))
+}
+
 // TestForkSession_CopiesHistoryBeforeUserMessage exercises the happy path:
 // forking at the second user message keeps the first user/assistant pair
 // and drops everything from the fork point onwards.
@@ -981,17 +1092,23 @@ func TestForkSession_ConcurrentWithLiveSessionMutation(t *testing.T) {
 	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
 
 	var wg sync.WaitGroup
-	for range 50 {
+	titles := make([]string, 50)
+	for index := range titles {
 		wg.Go(func() {
 			parent.AddMessage(session.UserMessage("concurrent"))
 		})
 		wg.Go(func() {
-			if _, err := sm.ForkSession(ctx, parent.ID, 0); err != nil {
+			forked, err := sm.ForkSession(ctx, parent.ID, 0)
+			if err != nil {
 				t.Errorf("ForkSession: %v", err)
+				return
 			}
+			titles[index] = forked.Title
 		})
 	}
 	wg.Wait()
+	slices.Sort(titles)
+	assert.Len(t, slices.Compact(titles), len(titles))
 }
 
 // Regression: repeated forks of the same parent must pick (fork 1),
@@ -1245,6 +1362,80 @@ func TestUpdateSessionPermissionsConcurrentReads(t *testing.T) {
 	}
 }
 
+func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	model := &fixedModel{reply: "answer"}
+	root := agent.New("root", "test agent", agent.WithModel(model))
+	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root)),
+		runtime.WithSessionCompaction(false), runtime.WithModelStore(noPricing{}), runtime.WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	second := &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "second"}}
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+
+	events, err := sm.RunSession(ctx, sess.ID, "agent", "root", nil, "")
+	require.NoError(t, err)
+	var announced []string
+	for event := range events {
+		if prompt, ok := event.(*runtime.UserMessageEvent); ok {
+			announced = append(announced, prompt.Message)
+		}
+	}
+	require.Equal(t, []string{"second"}, announced)
+	require.Equal(t, int32(1), model.calls.Load())
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, history := range []*session.Session{sess, reloaded} {
+		var prompts []string
+		for _, msg := range history.GetAllMessages() {
+			if msg.Message.Role == chat.MessageRoleUser {
+				prompts = append(prompts, msg.Message.Content)
+			}
+		}
+		assert.Equal(t, []string{"first", "second"}, prompts)
+	}
+}
+
+func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	second := session.UserMessage("second")
+	second.Message.MessageID = sess.GetAllMessages()[0].Message.MessageID
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, history := range []*session.Session{sess, reloaded} {
+		messages := history.GetAllMessages()
+		require.Len(t, messages, 2)
+		assert.Equal(t, "first", messages[0].Message.Content)
+		assert.Equal(t, "second", messages[1].Message.Content)
+		assert.Equal(t, second.Message.MessageID, messages[1].Message.MessageID)
+	}
+}
+
 // TestAddMessage_SQLitePersistedToolResultCappedOnReload pins the read-time
 // backstop for the generic API path: SessionManager.AddMessage persists a
 // tool result through the store without Session.AddMessage's ingest-time
@@ -1287,7 +1478,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	reloaded.MaxToolResultTokens = agt.MaxToolResultTokens()
 
 	var got string
-	for _, msg := range reloaded.GetMessages(agt) {
+	for _, msg := range sessionprompt.Messages(reloaded, agt) {
 		if msg.Role == chat.MessageRoleTool && msg.ToolCallID == "tc" {
 			got = msg.Content
 		}
@@ -1349,8 +1540,7 @@ func waitSessionIdle(t *testing.T, sm *SessionManager, sessionID string) {
 	synctest.Wait()
 	rt, ok := sm.runtimeSessions.Load(sessionID)
 	require.True(t, ok)
-	require.True(t, rt.streaming.TryLock(), "session must be idle")
-	rt.streaming.Unlock()
+	require.True(t, rt.state.probeStreamIdle(), "session must be idle")
 }
 
 // replaySessionEvents streams sessionID's event log until want events have
@@ -2349,7 +2539,7 @@ func TestApplyAgentSwitchCommands_SwitchesAndStripsPrefix(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2373,7 +2563,7 @@ func TestApplyAgentSwitchCommands_SkipsSetWhenAlreadyOnTarget(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan another step"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2397,7 +2587,7 @@ func TestApplyAgentSwitchCommands_LeavesInstructionCommandsAlone(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/help me"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls, "instruction-expansion commands must not switch agents")
 	assert.Equal(t, "root", rt.currentAgent)
@@ -2416,7 +2606,7 @@ func TestApplyAgentSwitchCommands_PassesThroughUnknownCommands(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/random-command with args"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/random-command with args", messages[0].Content)
@@ -2436,7 +2626,7 @@ func TestApplyAgentSwitchCommands_IgnoresNonUserRoles(t *testing.T) {
 		{Role: chat.MessageRoleAssistant, Content: "/plan should not switch"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/plan should not switch", messages[0].Content)
@@ -2459,7 +2649,7 @@ func TestApplyAgentSwitchCommands_PropagatesSetCurrentAgentError(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "/plan explain X", messages[0].Content, "content must be untouched when the switch failed")
 }
@@ -2483,7 +2673,7 @@ func TestApplyAgentSwitchCommands_ResolvesUsingPreSwitchAgent(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2515,7 +2705,7 @@ func TestApplyAgentSwitchCommands_MultiBatchLookupUsesPreBatchAgent(t *testing.T
 		{Role: chat.MessageRoleUser, Content: "/build step two"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, "step one", messages[0].Content)
 	assert.Equal(t, "step two", messages[1].Content, "/build must be recognized against root's table even after /plan already switched the runtime")
@@ -2551,7 +2741,7 @@ func TestApplyAgentSwitchCommands_RollsBackOnBatchFailure(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/bad step two"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "root", rt.currentAgent, "runtime must be restored to the pre-batch agent")
 	assert.Equal(t, []string{"planner", "nonexistent", "root"}, rt.setCalls)

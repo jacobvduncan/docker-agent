@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/docker/docker-agent/pkg/input"
 	"github.com/docker/docker-agent/pkg/leantui"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/profiling"
 	"github.com/docker/docker-agent/pkg/runregistry"
@@ -93,6 +95,7 @@ type runExecFlags struct {
 	memProfile        string
 	forceTUI          bool
 	tour              bool
+	interactiveLogin  bool
 	sandbox           bool
 	sandboxTemplate   string
 	sandboxOptions    sandbox.Options
@@ -521,6 +524,8 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		statusOut.Println("Recording mode enabled, cassette: " + cassettePath)
 	}
 
+	f.interactiveLogin = f.canDeferChatGPTAuth(useTUI, args)
+
 	b, err := f.selectBackend(agentFileName)
 	if err != nil {
 		return err
@@ -568,7 +573,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		}
 	}
 
-	loadResult, createdWorktree, wd, err := f.loadTeamInWorktree(ctx, b, baseDir)
+	loadResult, createdWorktree, wd, err := f.loadTeamInWorktree(ctx, b, baseDir, args)
 	if err != nil {
 		return err
 	}
@@ -636,6 +641,9 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	tuiOptions := f.tuiOpts(args)
 	if f.sessionID != "" {
 		tuiOptions = append(tuiOptions, tui.WithExplicitSession())
+	}
+	if cassettePath != "" || f.fakeResponses != "" {
+		tuiOptions = append(tuiOptions, tui.WithCassetteMode())
 	}
 	if resume := programResumeFromContext(ctx); resume != nil && !f.lean && cassettePath == "" && f.fakeResponses == "" {
 		if err := resume.openStore(); err == nil {
@@ -784,7 +792,7 @@ func printWorktreeStatus(out *cli.Printer, wt *worktree.Worktree) {
 	}
 }
 
-func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd string) (*teamloader.LoadResult, *worktree.Worktree, string, error) {
+func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd string, args []string) (*teamloader.LoadResult, *worktree.Worktree, string, error) {
 	createdWorktree, err := f.setupWorktree(ctx, wd)
 	if err != nil {
 		return nil, nil, wd, err
@@ -795,6 +803,11 @@ func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd str
 	}
 
 	loadResult, err := b.LoadTeam(ctx, b.LoadTeamRequest())
+	if err == nil && loadResult != nil && f.interactiveLogin && setupOfferAvailable(f.exec, os.Getenv) {
+		if err = f.startupLoginError(ctx, loadResult.Team, args); err != nil {
+			stopToolSets(ctx, loadResult.Team)
+		}
+	}
 	if err != nil {
 		// The worktree was created before the load; tear it down so a load
 		// failure doesn't leave an orphaned worktree behind. A fresh context
@@ -883,7 +896,11 @@ func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt
 		out.Println("Failed to remove git worktree " + wt.Dir + ": " + err.Error())
 		return
 	}
-	out.Println("Removed git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
+	branch := "branch "
+	if wt.KeepBranch {
+		branch = "kept branch "
+	}
+	out.Println("Removed git worktree " + wt.Dir + " (" + branch + wt.Branch + ").")
 }
 
 // promptRemoveDirtyWorktree asks the user whether to discard a worktree that
@@ -902,7 +919,11 @@ func promptRemoveDirtyWorktree(ctx context.Context, out *cli.Printer, wt *worktr
 	}
 
 	out.Println("\nThe git worktree " + wt.Dir + " (branch " + wt.Branch + ") still has " + strings.Join(held, ", ") + ".")
-	out.Println("  y: delete the worktree, its branch, and all of this work")
+	if wt.KeepBranch {
+		out.Println("  y: delete the worktree and all work that is not committed to branch " + wt.Branch)
+	} else {
+		out.Println("  y: delete the worktree, its branch, and all of this work")
+	}
 	out.Println("  N: keep them so you can return later")
 	out.Print("Delete this worktree and discard the work? (y/N) ")
 
@@ -962,8 +983,32 @@ func (f *runExecFlags) dispatchWorktreeCreate(ctx context.Context, out *cli.Prin
 	return nil
 }
 
+func (f *runExecFlags) canDeferChatGPTAuth(useTUI bool, args []string) bool {
+	if !useTUI || f.lean || f.dryRun || f.recordPath != "" || f.fakeResponses != "" {
+		return false
+	}
+	disabled := func(name string) bool {
+		return slices.ContainsFunc(f.disabledCommands, func(key string) bool {
+			return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(key), "/"), name)
+		})
+	}
+	// Startup logout must be able to remove corrupt credentials even without /login.
+	return !disabled("login") || (startupCommand(args) == "/logout" && !disabled("logout"))
+}
+
+func startupCommand(args []string) string {
+	if len(args) < 2 {
+		return ""
+	}
+	name, _, _ := strings.Cut(strings.TrimSpace(args[1]), " ")
+	return name
+}
+
 func (f *runExecFlags) loadAgentFrom(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error) {
 	opts := append(loaderdefaults.Opts(), teamloader.WithModelOverrides(req.ModelOverrides))
+	if f.interactiveLogin {
+		opts = append(opts, teamloader.WithModelOptions(options.WithDeferredChatGPTAuth()))
+	}
 	if len(req.PromptFiles) > 0 {
 		opts = append(opts, teamloader.WithPromptFiles(req.PromptFiles))
 	}
@@ -981,6 +1026,9 @@ func (f *runExecFlags) runtimeOpts(loadResult *teamloader.LoadResult, runConfig 
 		runtime.WithCurrentAgent(agentName),
 		runtime.WithWorkingDir(runConfig.WorkingDir),
 		runtime.WithTracer(otel.Tracer(AppName)),
+	}
+	if f.interactiveLogin {
+		opts = append(opts, runtime.WithDeferredChatGPTAuth())
 	}
 	return append(opts, loadedOpts...)
 }
@@ -1064,6 +1112,7 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 				session.WithSafetyPolicy(req.SafetyPolicy)(sess)
 			}
 			sess.HideToolResults = req.HideToolResults
+			session.WithAgentLimits(agt)(sess)
 
 			// Apply any stored model overrides from the session
 			applyStoredModelOverrides(ctx, localRt, sess)
@@ -1092,9 +1141,10 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 }
 
 func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session) {
-	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && rt.SupportsModelSwitching() {
+	ms, ok := rt.(runtime.ModelSwitcher)
+	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && ok && ms.SupportsModelSwitching() {
 		for agentName, modelRef := range overrides {
-			if err := rt.SetAgentModel(ctx, agentName, modelRef); err != nil {
+			if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
 			}
 		}
@@ -1154,7 +1204,7 @@ func readInitialMessage(args []string) (*string, error) {
 // tuiOpts returns the TUI options derived from the current flags. args are
 // the run command's positional arguments, used to detect an initial message.
 func (f *runExecFlags) tuiOpts(args []string) []tui.Option {
-	opts := []tui.Option{tui.WithEnvProvider(f.runConfig.EnvProvider())}
+	var opts []tui.Option
 	if f.lean {
 		opts = append(opts, tui.WithLeanMode())
 	}
@@ -1215,9 +1265,7 @@ func (f *runExecFlags) shouldOfferTour(args []string) bool {
 // (no alternate screen) and sends the first/queued messages itself rather than
 // through the App's bubbletea command pipeline.
 func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, cleanup func(), args []string, opts ...app.Opt) error {
-	if gen := rt.TitleGenerator(ctx); gen != nil {
-		opts = append(opts, app.WithTitleGenerator(gen))
-	}
+	opts = appendTitleGeneratorOpt(ctx, rt, opts)
 	a := app.New(ctx, rt, sess, opts...)
 
 	firstMessage, err := readInitialMessage(args)
@@ -1293,10 +1341,7 @@ func (f *runExecFlags) buildAppOpts(args []string) ([]app.Opt, error) {
 // sessions use this method so their options never drift apart.
 func (f *runExecFlags) buildSessionOpts(agt *agent.Agent, t *team.Team, req runtime.CreateSessionRequest) []session.Opt {
 	return []session.Opt{
-		session.WithMaxIterations(agt.MaxIterations()),
-		session.WithMaxConsecutiveToolCalls(agt.MaxConsecutiveToolCalls()),
-		session.WithMaxOldToolCallTokens(agt.MaxOldToolCallTokens()),
-		session.WithMaxToolResultTokens(agt.MaxToolResultTokens()),
+		session.WithAgentLimits(agt),
 		// WithToolsApproved before WithSafetyPolicy so a resolved safety
 		// policy wins over the legacy yolo boolean; an empty policy is a
 		// no-op and leaves the yolo-derived state alone.
@@ -1429,10 +1474,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		newSess := session.New(f.buildSessionOpts(agt, t, spawnReq)...)
 
 		// Create the app
-		var appOpts []app.Opt
-		if gen := localRt.TitleGenerator(spawnCtx); gen != nil {
-			appOpts = append(appOpts, app.WithTitleGenerator(gen))
-		}
+		appOpts := appendTitleGeneratorOpt(spawnCtx, localRt, nil)
 		if ctrl != nil {
 			appOpts = append(appOpts, app.WithSnapshotController(ctrl))
 		}
@@ -1442,7 +1484,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		}
 
 		// Create cleanup function
-		cleanup := detachOnClose(func() { stopToolSets(spawnCtx, t) }, detachRuntime)
+		cleanup := detachOnClose(func() { closeRuntime(spawnCtx, t, localRt) }, detachRuntime)
 
 		a := app.New(spawnCtx, localRt, newSess, appOpts...)
 
@@ -1464,6 +1506,17 @@ func stopToolSets(ctx context.Context, t toolStopper) {
 	defer cancel()
 	if err := t.StopToolSets(ctx); err != nil {
 		slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
+	}
+}
+
+// closeRuntime stops the tools while the runtime closes. Only Close stops the
+// background agents, which must not go on while a slow tool shuts down.
+func closeRuntime(ctx context.Context, t toolStopper, rt io.Closer) {
+	closed := make(chan error, 1)
+	go func() { closed <- rt.Close() }()
+	stopToolSets(ctx, t)
+	if err := <-closed; err != nil {
+		slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
 	}
 }
 

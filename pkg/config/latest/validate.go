@@ -294,21 +294,35 @@ func (a *AgentConfig) validateHarness() error {
 
 	h := a.Harness
 	switch h.Type {
-	case "claude-code", "codex", "pi", "opencode", "command-code":
+	case "claude-code", "codex", "pi", "opencode", "command-code", "antigravity":
 	case "":
 		return errors.New("harness.type is required")
 	default:
-		return fmt.Errorf("unsupported harness.type %q (must be one of: claude-code, codex, pi, opencode, command-code)", h.Type)
+		return fmt.Errorf("unsupported harness.type %q (must be one of: claude-code, codex, pi, opencode, command-code, antigravity)", h.Type)
 	}
 
 	if h.Effort != "" {
-		if h.Type != "claude-code" && h.Type != "command-code" {
-			return errors.New("harness.effort can only be used with harness.type 'claude-code' or 'command-code'")
-		}
-		switch h.Effort {
-		case "low", "medium", "high", "xhigh", "max":
+		switch h.Type {
+		case "claude-code", "command-code", "antigravity":
+			switch h.Effort {
+			case "low", "medium", "high", "xhigh", "max":
+			default:
+				return errors.New("harness.effort must be one of: low, medium, high, xhigh, max")
+			}
+		case "codex":
+			switch h.Effort {
+			case "low", "medium", "high", "xhigh":
+			default:
+				return errors.New("harness.effort for codex must be one of: low, medium, high, xhigh")
+			}
+		case "pi":
+			switch h.Effort {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return errors.New("harness.effort for pi must be one of: none, minimal, low, medium, high, xhigh, max")
+			}
 		default:
-			return errors.New("harness.effort must be one of: low, medium, high, xhigh, max")
+			return errors.New("harness.effort can only be used with harness.type 'claude-code', 'command-code', 'codex', 'pi', or 'antigravity'")
 		}
 	}
 	if h.Agent != "" && h.Type != "opencode" {
@@ -367,6 +381,9 @@ func (t *Toolset) validate() error {
 	}
 	if t.MaxOutputBytes != nil && t.Type != "openapi" {
 		return errors.New("max_output_bytes can only be used with type 'openapi'")
+	}
+	if len(t.AllowedHeaderOrigins) > 0 && t.Type != "openapi" {
+		return errors.New("allowed_header_origins can only be used with type 'openapi'")
 	}
 	if t.EscapeHTML != nil && t.Type != "fetch" {
 		return errors.New("escape_html can only be used with type 'fetch'")
@@ -511,6 +528,11 @@ func (t *Toolset) validate() error {
 		if t.MaxOutputBytes != nil && *t.MaxOutputBytes < 0 {
 			return errors.New("max_output_bytes must not be negative")
 		}
+		for _, origin := range t.AllowedHeaderOrigins {
+			if err := validateHeaderOrigin(origin); err != nil {
+				return err
+			}
+		}
 	case "open_url":
 		if t.URL == "" {
 			return errors.New("open_url toolset requires a url to be set")
@@ -653,6 +675,17 @@ func validateCallbackRedirectURL(raw string) error {
 	}
 	if scheme == "http" && !isLoopbackHost(u.Host) {
 		return fmt.Errorf("oauth callbackRedirectURL must use https for non-loopback hosts: %q", raw)
+	}
+	return nil
+}
+
+// validateHeaderOrigin accepts scheme://host[:port] only: a path or a query
+// would suggest a narrower match than the origin the toolset compares.
+func validateHeaderOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("allowed_header_origins: %q is not an http(s) origin such as https://api.example.com", origin)
 	}
 	return nil
 }

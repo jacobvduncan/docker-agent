@@ -93,13 +93,14 @@ func keepTokenBudget(contextLimit int64) int64 {
 type Result struct {
 	// Summary is the text that replaces the compacted conversation.
 	Summary string
-	// FirstKeptEntry is the index in the parent session's Messages
-	// slice of the first message preserved verbatim after compaction.
+	// FirstKeptEntry is the conversation index of the first message
+	// preserved verbatim after compaction (see [session.ConversationItems]).
 	// All earlier non-system messages are folded into Summary.
 	FirstKeptEntry int
 	// Cost is the dollar cost of producing Summary (zero for non-LLM
 	// strategies).
-	Cost float64
+	Cost     float64
+	Unpriced bool
 	// Model names the model that produced Summary (empty for non-LLM
 	// strategies), so cost-per-model breakdowns can attribute Cost.
 	Model string
@@ -232,6 +233,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 		conversationBudget int64
 		priorCost          float64
 		priorUsage         chat.Usage
+		priorUnpriced      bool
 		overflowErr        error
 	)
 	for attempt := 0; ; attempt++ {
@@ -273,6 +275,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 			_, failedUsage := runUsage(compactionSession, seedLen)
 			overflowErr = err
 			priorCost += compactionSession.TotalCost()
+			priorUnpriced = priorUnpriced || compactionSession.HasUnpricedUsage()
 			priorUsage.Add(&failedUsage)
 			conversationBudget = conversationTokens / 2
 			slog.WarnContext(ctx, "Summary request overflowed the model's context window; retrying with less conversation",
@@ -301,6 +304,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 			Summary:        summary,
 			FirstKeptEntry: firstKeptEntry,
 			Cost:           priorCost + compactionSession.TotalCost(),
+			Unpriced:       priorUnpriced || compactionSession.HasUnpricedUsage(),
 			Model:          model,
 			Usage:          usage,
 			InputTokens:    compactionSession.OutputTokens,
@@ -330,7 +334,7 @@ func runUsage(sess *session.Session, seedLen int) (string, chat.Usage) {
 	return model, usage
 }
 
-// ComputeFirstKeptEntry returns the index in sess.Messages of the
+// ComputeFirstKeptEntry returns the conversation index of the
 // first message preserved verbatim after compaction, given the
 // [keepTokenBudget] window for contextLimit. Used by the runtime when
 // a hook supplies its own summary so the kept-tail policy stays
@@ -440,7 +444,7 @@ func estimateTokens(estimator compaction.Estimator, messages []chat.Message) int
 
 // firstKeptSessionIndex translates a split index produced against the
 // chat-message list returned by [session.Session.CompactionInput] back to an
-// index in sess.Messages, suitable for the new summary's
+// index in the conversation, suitable for the new summary's
 // FirstKeptEntry. Out-of-range splits map to itemCount, matching the
 // "compact everything; keep nothing of the tail" sentinel that
 // session.buildSessionSummaryMessages handles by skipping the

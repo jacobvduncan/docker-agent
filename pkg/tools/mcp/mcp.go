@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -201,6 +203,7 @@ type mcpClient interface {
 type Toolset struct {
 	name         string
 	mcpClient    mcpClient
+	apps         appPolicy
 	logID        string
 	description  string // user-visible description, set by constructors
 	instructions string
@@ -216,12 +219,16 @@ type Toolset struct {
 	mu sync.Mutex
 	// refreshCtx belongs to the current connection, not the triggering request.
 	refreshCtx context.Context //nolint:containedctx // cancelled when that connection closes
+	// connGen tracks the active clientSession generation so delayed Close calls
+	// from an older session cannot tear down a replacement session.
+	connGen uint64
 
 	// Cached tools and prompts, invalidated via MCP notifications and
 	// supervisor disconnect callbacks. cacheGen is bumped on each
 	// invalidation so that a concurrent Tools()/ListPrompts() call can
 	// detect that its result is stale and drop it.
 	cachedTools   []tools.Tool
+	appTools      map[string]*mcp.Tool
 	cachedPrompts []PromptInfo
 	cacheGen      uint64
 
@@ -233,6 +240,7 @@ type Toolset struct {
 // generation counter. The caller must hold ts.mu.
 func (ts *Toolset) invalidateCache() {
 	ts.cachedTools = nil
+	ts.appTools = nil
 	ts.cachedPrompts = nil
 	ts.cacheGen++
 }
@@ -694,6 +702,10 @@ func (c *clientConnector) Connect(ctx context.Context) (lifecycle.Session, error
 		},
 	}
 
+	if ts.apps.enabled.Load() {
+		initRequest.Params.Capabilities.AddExtension(appsExtension, map[string]any{"mimeTypes": []string{appMIMEType}})
+	}
+
 	// Note: a retry loop for "failed to send initialized notification" used
 	// to live here. Its predicate matched an error string only the retired
 	// mark3labs/mcp-go client produced; neither transport in the official
@@ -729,33 +741,113 @@ func (c *clientConnector) Connect(ctx context.Context) (lifecycle.Session, error
 	}
 
 	slog.DebugContext(ctx, "Started MCP toolset successfully", "server", ts.logID)
+	var (
+		bound boundSessionClient
+		snap  boundSession
+	)
+	// Session-owned clients (such as sessionRemoteClient) never auto-reconnect
+	// and rely on their custom Close wrapper (e.g. sessionRemoteError).
+	if !ts.sessionOwned {
+		if sc, ok := ts.mcpClient.(boundSessionClient); ok {
+			bound = sc
+			snap = sc.captureBoundSession()
+		}
+	}
+
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.invalidateCache()
 	ts.instructions = result.Instructions
 	ts.refreshCtx = refreshCtx
+	ts.connGen++
+	gen := ts.connGen
 	connected = true
 
-	return &clientSession{client: ts.mcpClient, cancel: cancel}, nil
+	return &clientSession{
+		ts:     ts,
+		client: ts.mcpClient,
+		bound:  bound,
+		snap:   snap,
+		gen:    gen,
+		cancel: cancel,
+	}, nil
+}
+
+type boundSessionClient interface {
+	captureBoundSession() boundSession
+	clearSession(s *mcp.ClientSession)
+	isCurrentSession(s *mcp.ClientSession) bool
+	waitBoundSession(b boundSession) error
+	closeBoundSession(b boundSession) error
 }
 
 // clientSession adapts an mcpClient's Wait/Close to the lifecycle.Session
-// interface. The underlying client is shared across reconnects: a fresh
-// gomcp.ClientSession is created internally by the client each Initialize.
+// interface. For reconnectable clients, Wait, Detach, and Close are bound to
+// the exact session snapshot created by Connect.
 type clientSession struct {
-	client mcpClient
-	cancel context.CancelFunc
+	ts        *Toolset
+	client    mcpClient
+	bound     boundSessionClient
+	snap      boundSession
+	gen       uint64
+	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (s *clientSession) Wait() error {
-	err := s.client.Wait()
+	var err error
+	if s.bound != nil {
+		err = s.bound.waitBoundSession(s.snap)
+	} else {
+		err = s.client.Wait()
+	}
 	s.cancel()
 	return err
 }
 
-func (s *clientSession) Close(ctx context.Context) error {
+// Detach synchronously clears the shared client's reference to this session
+// (without I/O) so subsequent calls wait for reconnect rather than dispatching
+// onto a session scheduled for background teardown.
+func (s *clientSession) Detach() {
 	s.cancel()
-	return s.client.Close(ctx)
+	if s.bound != nil {
+		s.bound.clearSession(s.snap.session)
+	}
+}
+
+// CanAcceptCalls reports whether this session is still the active session on
+// the underlying client. After an unforced disconnect clears the SDK session
+// in Wait, this returns false even before the watcher unpublishes the session
+// from the supervisor.
+func (s *clientSession) CanAcceptCalls() bool {
+	if s.bound != nil {
+		return s.bound.isCurrentSession(s.snap.session)
+	}
+	return true
+}
+
+func (s *clientSession) Close(ctx context.Context) error {
+	s.closeOnce.Do(func() {
+		s.cancel()
+		if s.bound != nil {
+			s.closeErr = s.bound.closeBoundSession(s.snap)
+			return
+		}
+		if s.ts != nil {
+			s.ts.mu.Lock()
+			current := s.ts.connGen == s.gen
+			if current {
+				s.ts.connGen++
+			}
+			s.ts.mu.Unlock()
+			if !current {
+				return
+			}
+		}
+		s.closeErr = s.client.Close(ctx)
+	})
+	return s.closeErr
 }
 
 func (ts *Toolset) Instructions() string {
@@ -804,6 +896,10 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 	resp := ts.mcpClient.ListTools(ctx, &mcp.ListToolsParams{})
 
 	var toolsList []tools.Tool
+	var appTools map[string]*mcp.Tool
+	if ts.apps.enabled.Load() {
+		appTools = make(map[string]*mcp.Tool)
+	}
 	for t, err := range resp {
 		if err != nil {
 			var rpcErr *jsonrpc.Error
@@ -813,25 +909,17 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 			return nil, err
 		}
 
-		name := t.Name
-		if ts.name != "" {
-			name = fmt.Sprintf("%s_%s", ts.name, name)
+		if appTools != nil {
+			appTools[t.Name] = t
+			if !visibleTo(t, "model") {
+				continue
+			}
 		}
 
-		tool := tools.Tool{
-			Name:         name,
-			Category:     "mcp",
-			Description:  t.Description,
-			Parameters:   t.InputSchema,
-			OutputSchema: t.OutputSchema,
-			Handler:      ts.callTool,
-		}
-		if t.Annotations != nil {
-			tool.Annotations = tools.ToolAnnotations(*t.Annotations)
-		}
+		tool := ts.definition(t)
 		toolsList = append(toolsList, tool)
 
-		slog.DebugContext(ctx, "Added MCP tool", "tool", name)
+		slog.DebugContext(ctx, "Added MCP tool", "tool", tool.Name)
 	}
 
 	toolsList = append(toolsList, eventToolsList...)
@@ -845,9 +933,25 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 	// caller re-fetches with the latest data.
 	if ts.cacheGen == gen {
 		ts.cachedTools = toolsList
+		ts.appTools = appTools
 	}
 
 	return toolsList, nil
+}
+
+func (ts *Toolset) definition(t *mcp.Tool) tools.Tool {
+	tool := tools.Tool{
+		Name:         ts.exposedName(t.Name),
+		Category:     "mcp",
+		Description:  t.Description,
+		Parameters:   t.InputSchema,
+		OutputSchema: t.OutputSchema,
+		Handler:      ts.callTool,
+	}
+	if t.Annotations != nil {
+		tool.Annotations = tools.ToolAnnotations(*t.Annotations)
+	}
+	return tool
 }
 
 // refreshToolCache fetches the tool list from the server and populates the
@@ -877,7 +981,16 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 
 	toolCall.Function.Arguments = cmp.Or(toolCall.Function.Arguments, "{}")
 	var args map[string]any
-	if err := tools.UnmarshalToolArguments(ctx, toolCall, &args); err != nil {
+	dec := json.NewDecoder(strings.NewReader(toolCall.Function.Arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
+		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
+		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing data after JSON object")
+		}
 		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
 		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
 	}
@@ -918,24 +1031,39 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 		defer cancel()
 	}
 
-	resp, err := ts.mcpClient.CallTool(callCtx, request)
+	origin := ts.appSource(serverToolName)
+	resp, dispatched, fallbackGen, err := ts.dispatchCallTool(callCtx, request)
 
-	// If the call failed with a connection or session error (e.g. the
-	// server restarted), trigger or wait for a reconnection and retry
-	// the call once. Skip retry if a task was already created so we never
-	// duplicate a non-idempotent async tool call.
-	if err != nil && !ts.sessionOwned && !isTaskExecutionError(err) && isConnectionError(err) && callCtx.Err() == nil {
-		slog.WarnContext(ctx, "MCP call failed, forcing reconnect and retrying", "tool", toolCall.Function.Name, "server", ts.logID, "error", err)
-		if waitErr := ts.supervisor.RestartAndWait(callCtx, sessionMissingRetryTimeout); waitErr != nil {
+	// Separate connection recovery from request replay. Only typed failures
+	// proving the server did not accept the invocation (direct missing session
+	// or no local session yet) are replayed once; ambiguous disconnects on
+	// either attempt recover the connection in the background and report that
+	// the tool may have run.
+	if err != nil && !ts.sessionOwned && !isTaskExecutionError(err) && callCtx.Err() == nil && canReplayCallTool(err) {
+		slog.WarnContext(ctx, "MCP call failed before acceptance, waiting for reconnect and retrying", "tool", toolCall.Function.Name, "server", ts.logID, "error", err)
+		var match func(lifecycle.Session) bool
+		if !errors.Is(err, errSessionNotInitialized) {
+			match = ts.sessionMatcher(dispatched, fallbackGen)
+		}
+		if waitErr := ts.supervisor.RestartAndWaitIf(callCtx, sessionMissingRetryTimeout, match); waitErr != nil {
 			return nil, ts.classifyCallToolError(ctx, callCtx, toolCall, start, fmt.Errorf("failed to reconnect after call failure: %w", waitErr))
 		}
-		resp, err = ts.mcpClient.CallTool(callCtx, request)
+		origin = ts.appSource(serverToolName)
+		resp, dispatched, fallbackGen, err = ts.dispatchCallTool(callCtx, request)
+	}
+	if err != nil && !ts.sessionOwned && !isTaskExecutionError(err) && callCtx.Err() == nil && isConnectionError(err) && !canReplayCallTool(err) {
+		slog.WarnContext(ctx, "MCP connection lost during tool call; reconnecting without replaying", "tool", toolCall.Function.Name, "server", ts.logID, "error", err)
+		ts.requestRestartForSession(callCtx, dispatched, fallbackGen)
+		return nil, ts.classifyCallToolError(ctx, callCtx, toolCall, start, fmt.Errorf("connection lost while waiting for tool result (the tool may have already run): %w", err))
 	}
 	if err != nil {
 		return nil, ts.classifyCallToolError(ctx, callCtx, toolCall, start, err)
 	}
 
 	result := processMCPContent(resp)
+	if origin != nil && origin.live() && ctx.Err() == nil {
+		result.MCPApp = &tools.MCPApp{Source: origin, URI: origin.uri, Tool: origin.tool, Arguments: args, Result: resp}
+	}
 	slog.DebugContext(ctx, "MCP tool call completed", "tool", toolCall.Function.Name, "output_length", len(result.Output))
 	slog.DebugContext(ctx, result.Output)
 	return result, nil
@@ -1216,19 +1344,82 @@ func (ts *Toolset) GetPrompt(ctx context.Context, name string, arguments map[str
 	return result, nil
 }
 
-// isConnectionError reports whether err is a connection or session error
-// that warrants a reconnect-and-retry (as opposed to an application-level
-// error that would fail again even after reconnecting).
-//
-// It defers to lifecycle.Classify, which understands the same set of
-// patterns the MCP SDK emits via ErrSessionMissing, EOF, net.Error, and
-// substring-wrapped transport failures.
-func isConnectionError(err error) bool {
-	if errors.Is(err, mcp.ErrSessionMissing) {
+func (ts *Toolset) dispatchCallTool(ctx context.Context, request *mcp.CallToolParams) (*mcp.CallToolResult, *mcp.ClientSession, uint64, error) {
+	// For reconnectable sessionClient implementations, only dispatch onto the
+	// session currently published to the supervisor so a call cannot run on a
+	// newly initialized SDK session before the supervisor can recover it.
+	if !ts.sessionOwned && ts.supervisor != nil {
+		if sc, ok := ts.mcpClient.(interface {
+			callOnSession(ctx context.Context, expected *mcp.ClientSession, request *mcp.CallToolParams) (*mcp.CallToolResult, error)
+		}); ok {
+			cs, ok := ts.supervisor.CurrentSession().(*clientSession)
+			if !ok || cs.snap.session == nil {
+				return nil, nil, 0, errSessionNotInitialized
+			}
+			resp, err := sc.callOnSession(ctx, cs.snap.session, request)
+			if errors.Is(err, tools.ErrMCPAppUnavailable) {
+				return nil, nil, 0, errSessionNotInitialized
+			}
+			return resp, cs.snap.session, cs.gen, err
+		}
+	}
+	ts.mu.Lock()
+	gen := ts.connGen
+	ts.mu.Unlock()
+	resp, err := ts.mcpClient.CallTool(ctx, request)
+	return resp, nil, gen, err
+}
+
+func (ts *Toolset) sessionMatcher(dispatched *mcp.ClientSession, fallbackGen uint64) func(lifecycle.Session) bool {
+	return func(sess lifecycle.Session) bool {
+		cs, ok := sess.(*clientSession)
+		if !ok {
+			return true
+		}
+		if dispatched != nil {
+			return cs.snap.session == dispatched
+		}
+		return fallbackGen == 0 || cs.gen == fallbackGen
+	}
+}
+
+func (ts *Toolset) requestRestartForSession(ctx context.Context, dispatched *mcp.ClientSession, fallbackGen uint64) {
+	if ts.supervisor == nil {
+		return
+	}
+	ts.supervisor.RequestRestart(ctx, ts.sessionMatcher(dispatched, fallbackGen))
+}
+
+// canReplayCallTool reports whether err is a typed failure proving the server
+// did not accept the tool invocation (direct missing session or no local
+// session yet). It deliberately avoids error-string matching and tool
+// annotations, and treats ErrSessionMissing combined with ErrConnectionClosed
+// as ambiguous (go-sdk retires already-dispatched in-flight calls that way when
+// another concurrent request receives HTTP 404).
+func canReplayCallTool(err error) bool {
+	if errors.Is(err, errSessionNotInitialized) {
 		return true
 	}
-	if errors.Is(err, io.EOF) {
+	return errors.Is(err, mcp.ErrSessionMissing) && !errors.Is(err, mcp.ErrConnectionClosed)
+}
+
+// isConnectionError reports whether err indicates a lost or broken transport
+// rather than a JSON-RPC response from a live MCP connection.
+func isConnectionError(err error) bool {
+	if errors.Is(err, mcp.ErrSessionMissing) ||
+		errors.Is(err, errSessionNotInitialized) ||
+		errors.Is(err, mcp.ErrConnectionClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return true
+	}
+	// Check after typed transport errors: go-sdk wraps HTTP transport failures
+	// with internal jsonrpc2.ErrRejected (*jsonrpc.Error) alongside io.EOF or net.Error.
+	if _, ok := errors.AsType[*jsonrpc.Error](err); ok {
+		return false
 	}
 	classified := lifecycle.Classify(err)
 	return errors.Is(classified, lifecycle.ErrTransport) ||

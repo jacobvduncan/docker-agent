@@ -19,8 +19,8 @@ type Event interface {
 }
 
 // SessionScoped is implemented by events that belong to a specific session.
-// The PersistenceObserver uses this to filter out sub-session events that
-// should not be persisted into the parent session's history.
+// Consumers use it to tell a session's own events from sub-session events
+// forwarded into its stream.
 type SessionScoped interface {
 	GetSessionID() string
 }
@@ -48,15 +48,12 @@ type UserMessageEvent struct {
 	AgentContext
 
 	MessageID       string             `json:"message_id,omitempty"`
+	QueuedMessageID string             `json:"-"`
 	Type            string             `json:"type"`
 	Message         string             `json:"message"`
 	MultiContent    []chat.MessagePart `json:"multi_content,omitempty"`
 	SessionID       string             `json:"session_id"`
 	SessionPosition int                `json:"session_position"` // Index in session.Messages, -1 if unknown
-
-	// stored is set when the message reached the session store before the
-	// event was emitted, so observers must not store it again.
-	stored bool
 }
 
 func UserMessage(message, sessionID string, multiContent []chat.MessagePart, sessionPos ...int) Event {
@@ -114,8 +111,8 @@ func PartialToolCall(toolCall tools.ToolCall, toolDefinition tools.Tool, agentNa
 }
 
 // ToolCallsRetractedEvent is sent when tool calls announced by
-// PartialToolCallEvent will never run: a refusal or a server fallback
-// superseded them.
+// PartialToolCallEvent will never run: a refusal, a truncation, a server
+// fallback or a failed stream superseded them.
 type ToolCallsRetractedEvent struct {
 	AgentContext
 
@@ -235,6 +232,8 @@ func (e *BackgroundAgentStatusEvent) GetSessionID() string { return e.SessionID 
 type StreamStartedEvent struct {
 	AgentContext
 
+	StreamID string `json:"stream_id,omitempty"`
+
 	Type      string `json:"type"`
 	SessionID string `json:"session_id,omitempty"`
 }
@@ -251,6 +250,8 @@ func (e *StreamStartedEvent) GetSessionID() string { return e.SessionID }
 
 type AgentChoiceEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	Content   string `json:"content"`
@@ -276,6 +277,8 @@ func AgentChoice(agentName, sessionID, content string, messageID ...string) Even
 
 type AgentChoiceReasoningEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	Content   string `json:"content"`
@@ -303,6 +306,8 @@ func AgentChoiceReasoning(agentName, sessionID, content string, messageID ...str
 // Text and tool calls are unaffected; later reasoning starts from an empty buffer.
 type AgentChoiceReasoningResetEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	SessionID string `json:"session_id"`
@@ -506,6 +511,8 @@ type Usage struct {
 	ContextLimit  int64         `json:"context_limit"`
 	Cost          float64       `json:"cost"`
 	LastMessage   *MessageUsage `json:"last_message,omitempty"`
+	// Unpriced marks a reported cost that omits unpriced turns or compaction.
+	Unpriced bool `json:"unpriced,omitempty"`
 	// SnapshotOnly refreshes totals without reporting another chat response.
 	SnapshotOnly bool `json:"snapshot_only,omitempty"`
 	// CompactionThreshold is the fraction of the context window at which
@@ -523,6 +530,10 @@ type MessageUsage struct {
 	Cost         float64
 	Model        string
 	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	// Attempts lists each model that ran when a server fallback spread the
+	// response across models, Model being its provider-qualified ID. The
+	// embedded Usage then describes only the last one.
+	Attempts []chat.UsageAttempt `json:"attempts,omitempty"`
 }
 
 // NewTokenUsageEvent creates a TokenUsageEvent with the given usage data.
@@ -535,9 +546,8 @@ func NewTokenUsageEvent(sessionID, agentName string, usage *Usage) Event {
 	}
 }
 
-// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so observers
-// that filter on it (e.g. PersistenceObserver) can drop sub-session
-// token-usage events.
+// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so consumers
+// can tell sub-session token-usage events apart.
 func (e *TokenUsageEvent) GetSessionID() string { return e.SessionID }
 
 // SessionUsage builds a Usage from the session's current token counts, the
@@ -560,6 +570,7 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 		ContextLength: input + output,
 		ContextLimit:  contextLimit,
 		Cost:          min(math.MaxFloat64, sess.OwnCost()+sess.EmbeddedSubSessionCost()),
+		Unpriced:      sess.HasUnpricedUsage(),
 	}
 	if len(compactionThreshold) > 0 {
 		u.CompactionThreshold = compactionThreshold[0]
@@ -570,9 +581,11 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 type SessionTitleEvent struct {
 	AgentContext
 
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title"`
+	Type      string              `json:"type"`
+	SessionID string              `json:"session_id"`
+	Title     string              `json:"title"`
+	Version   int64               `json:"version,omitempty"`
+	Source    session.TitleSource `json:"source,omitempty"`
 }
 
 func SessionTitle(sessionID, title string) Event {
@@ -580,6 +593,16 @@ func SessionTitle(sessionID, title string) Event {
 		Type:      "session_title",
 		SessionID: sessionID,
 		Title:     title,
+	}
+}
+
+func SessionTitleVersioned(sessionID, title string, version int64, source session.TitleSource) Event {
+	return &SessionTitleEvent{
+		Type:      "session_title",
+		SessionID: sessionID,
+		Title:     title,
+		Version:   version,
+		Source:    source,
 	}
 }
 
@@ -618,16 +641,12 @@ type SessionSummaryEvent struct {
 
 	Type           string      `json:"type"`
 	SessionID      string      `json:"session_id"`
+	CompactionID   string      `json:"compaction_id,omitempty"`
 	Summary        string      `json:"summary"`
 	FirstKeptEntry int         `json:"first_kept_entry,omitempty"`
 	Cost           float64     `json:"cost,omitempty"`
 	Model          string      `json:"model,omitempty"`
 	Usage          *chat.Usage `json:"usage,omitempty"`
-
-	// persisted is set when the compaction path wrote this summary directly.
-	// The persistence observer uses it to avoid writing the same summary again
-	// on normal observed RunStream executions. It is intentionally not serialized.
-	persisted bool
 }
 
 // SessionSummary builds the event announcing an applied compaction summary.
@@ -636,9 +655,16 @@ type SessionSummaryEvent struct {
 // model and usage attribute that cost to the model that generated the
 // summary; empty/nil when no LLM call ran.
 func SessionSummary(sessionID, summary, agentName string, firstKeptEntry int, cost float64, model string, usage *chat.Usage) Event {
+	return SessionSummaryWithID(sessionID, "", summary, agentName, firstKeptEntry, cost, model, usage)
+}
+
+// SessionSummaryWithID builds the event announcing a committed compaction
+// summary carrying its persisted opaque compactionID.
+func SessionSummaryWithID(sessionID, compactionID, summary, agentName string, firstKeptEntry int, cost float64, model string, usage *chat.Usage) Event {
 	return &SessionSummaryEvent{
 		Type:           "session_summary",
 		SessionID:      sessionID,
+		CompactionID:   compactionID,
 		Summary:        summary,
 		FirstKeptEntry: firstKeptEntry,
 		Cost:           cost,
@@ -716,6 +742,8 @@ const StreamStopReasonMaxIterations = "max_iterations"
 // have finished when this event arrives: it is emitted before they run.
 type StreamStoppedEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	SessionID string `json:"session_id,omitempty"`
@@ -1308,9 +1336,10 @@ func HookBlocked(toolCall tools.ToolCall, toolDefinition tools.Tool, message, ag
 }
 
 // MessageAddedEvent is emitted when a message is added to the session.
-// This event is used by the PersistenceObserver to persist messages.
 type MessageAddedEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string           `json:"type"`
 	SessionID string           `json:"session_id"`
@@ -1336,7 +1365,6 @@ func MessageAdded(sessionID string, msg *session.Message, agentName string) Even
 }
 
 // SubSessionCompletedEvent is emitted when a sub-session completes and is added to parent.
-// This event is used by the PersistenceObserver to persist sub-sessions.
 type SubSessionCompletedEvent struct {
 	AgentContext
 

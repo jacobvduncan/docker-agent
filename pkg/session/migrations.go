@@ -112,34 +112,50 @@ func (m *MigrationManager) checkForUnknownMigrations(ctx context.Context) error 
 
 // RunPendingMigrations executes all migrations that haven't been applied yet
 func (m *MigrationManager) RunPendingMigrations(ctx context.Context) error {
+	applied, err := m.appliedMigrationNames(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to query applied migrations: %w", err)
+	}
+
 	for _, migration := range m.migrations {
-		applied, err := m.isMigrationApplied(ctx, migration.Name)
-		if err != nil {
-			return fmt.Errorf("failed to check if migration %s is applied: %w", migration.Name, err)
+		if applied[migration.Name] {
+			continue
 		}
 
-		if !applied {
-			err = m.applyMigration(ctx, &migration)
-			if err != nil {
-				return fmt.Errorf("failed to apply migration %s: %w", migration.Name, err)
-			}
+		err = m.applyMigration(ctx, &migration)
+		if err != nil {
+			return fmt.Errorf("failed to apply migration %s: %w", migration.Name, err)
 		}
 	}
 
 	return nil
 }
 
-// isMigrationApplied checks if a migration has already been applied
-func (m *MigrationManager) isMigrationApplied(ctx context.Context, name string) (bool, error) {
-	var count int
-	err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations WHERE name = ?", name).Scan(&count)
+// appliedMigrationNames returns the set of migration names already recorded in the migrations table.
+func (m *MigrationManager) appliedMigrationNames(ctx context.Context) (map[string]bool, error) {
+	rows, err := m.db.QueryContext(ctx, "SELECT name FROM migrations")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return count > 0, nil
+	defer rows.Close()
+
+	applied := make(map[string]bool, len(m.migrations))
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		applied[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return applied, nil
 }
 
-// applyMigration applies a single migration
+// applyMigration applies a single migration. It rechecks the migrations table
+// inside the transaction so a stale pre-loop snapshot cannot re-run a migration
+// committed by another handle mid-loop.
 func (m *MigrationManager) applyMigration(ctx context.Context, migration *Migration) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -150,6 +166,14 @@ func (m *MigrationManager) applyMigration(ctx context.Context, migration *Migrat
 			slog.ErrorContext(ctx, "failed to rollback migration transaction", "error", err)
 		}
 	}()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations WHERE name = ?", migration.Name).Scan(&count); err != nil {
+		return fmt.Errorf("failed to check if migration %s is applied: %w", migration.Name, err)
+	}
+	if count > 0 {
+		return nil
+	}
 
 	// Execute SQL migration if present
 	if migration.UpSQL != "" {
@@ -514,6 +538,48 @@ func getAllMigrations() []Migration {
 				)
 			`,
 			DownSQL: `DROP TABLE IF EXISTS session_runs`,
+		},
+		{
+			ID:          33,
+			Name:        "033_add_todo_lists",
+			Description: "Retain conversation-scoped todo lists under their root session",
+			UpSQL: `
+				CREATE TABLE todo_lists (
+					root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+					session_id TEXT NOT NULL,
+					agent_name TEXT NOT NULL,
+					toolset_key TEXT NOT NULL,
+					last_id INTEGER NOT NULL,
+					todos TEXT NOT NULL,
+					PRIMARY KEY (session_id, agent_name, toolset_key)
+				);
+				CREATE INDEX idx_todo_lists_root ON todo_lists(root_id);
+			`,
+			DownSQL: `DROP TABLE IF EXISTS todo_lists`,
+		},
+		{
+			ID:          34,
+			Name:        "034_add_session_title_metadata",
+			Description: "Persist session title provenance, version, automatic attempt count, and refinement state",
+			UpSQL: `
+				ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT '';
+				ALTER TABLE sessions ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_auto_attempts INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_refined BOOLEAN NOT NULL DEFAULT 0;
+				UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '';
+			`,
+		},
+		{
+			ID:          35,
+			Name:        "035_add_unpriced_session_items",
+			Description: "Distinguish unpriced compaction summaries from known zero cost",
+			UpSQL:       `ALTER TABLE session_items ADD COLUMN unpriced BOOLEAN NOT NULL DEFAULT 0`,
+		},
+		{
+			ID:          36,
+			Name:        "036_add_compaction_id_to_session_items",
+			Description: "Persist opaque compaction IDs for committed summary items",
+			UpSQL:       `ALTER TABLE session_items ADD COLUMN compaction_id TEXT NOT NULL DEFAULT ''`,
 		},
 	}
 }

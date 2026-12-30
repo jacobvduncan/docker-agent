@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +23,9 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -37,11 +41,13 @@ const testWorkspaceRoot = "/srv/agui-workspace"
 type mockStream struct {
 	responses []chat.MessageStreamResponse
 	idx       int
+	// err ends the stream instead of io.EOF.
+	err error
 }
 
 func (m *mockStream) Recv() (chat.MessageStreamResponse, error) {
 	if m.idx >= len(m.responses) {
-		return chat.MessageStreamResponse{}, io.EOF
+		return chat.MessageStreamResponse{}, cmp.Or(m.err, io.EOF)
 	}
 	resp := m.responses[m.idx]
 	m.idx++
@@ -57,19 +63,38 @@ type scriptedProvider struct {
 	streams [][]chat.MessageStreamResponse
 	err     error
 	calls   [][]chat.Message
+	// offered are the tool names each call received.
+	offered [][]string
+	// cuts ends the n-th scripted stream with an error.
+	cuts   map[int]error
+	served int
+	// caps are the declared input capabilities; nil means text only.
+	caps *latest.CapabilitiesConfig
+	// id overrides the default test/mock-model ID when valid.
+	id modelsdev.ID
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
 	return &scriptedProvider{streams: streams}
 }
 
-func (p *scriptedProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
+func (p *scriptedProvider) ID() modelsdev.ID {
+	if p.id.IsValid() {
+		return p.id
+	}
+	return modelsdev.NewID("test", "mock-model")
+}
 
-func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.calls = append(p.calls, messages)
+	names := make([]string, 0, len(offered))
+	for _, t := range offered {
+		names = append(names, t.Name)
+	}
+	p.offered = append(p.offered, names)
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -78,11 +103,14 @@ func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, message
 	}
 	next := p.streams[0]
 	p.streams = p.streams[1:]
-	return &mockStream{responses: next}, nil
+	p.served++
+	return &mockStream{responses: next, err: p.cuts[p.served-1]}, nil
 }
 
-func (p *scriptedProvider) BaseConfig() base.Config { return base.Config{} }
-func (p *scriptedProvider) MaxTokens() int          { return 0 }
+func (p *scriptedProvider) BaseConfig() base.Config {
+	return base.Config{ModelConfig: latest.ModelConfig{Capabilities: p.caps}}
+}
+func (p *scriptedProvider) MaxTokens() int { return 0 }
 
 func (p *scriptedProvider) setErr(err error) {
 	p.mu.Lock()
@@ -162,14 +190,68 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
+var sqliteTemplateCache struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// sqliteTemplate runs sqlitestore migrations once per test process and caches
+// the resulting database bytes so per-test stores skip repeated migration fsyncs.
+func sqliteTemplate(t *testing.T) []byte {
+	t.Helper()
+
+	sqliteTemplateCache.once.Do(func() {
+		dbPath := filepath.Join(t.TempDir(), "session.db")
+		store, err := sqlitestore.New(context.WithoutCancel(t.Context()), dbPath)
+		if err != nil {
+			sqliteTemplateCache.err = err
+			return
+		}
+		if err := store.Close(); err != nil {
+			sqliteTemplateCache.err = err
+			return
+		}
+		sqliteTemplateCache.data, sqliteTemplateCache.err = os.ReadFile(dbPath)
+	})
+	require.NoError(t, sqliteTemplateCache.err)
+	return sqliteTemplateCache.data
+}
+
+// sqliteDBPath returns a fresh per-test SQLite path seeded with the migrated schema.
+func sqliteDBPath(t *testing.T) string {
+	t.Helper()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	require.NoError(t, os.WriteFile(dbPath, sqliteTemplate(t), 0o600))
+	return dbPath
+}
+
 // sqliteStore opens the store production uses, on a database of its own.
 func sqliteStore(t *testing.T) session.Store {
 	t.Helper()
 
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+	store, err := sqlitestore.New(t.Context(), sqliteDBPath(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// newTestServer creates a server with an in-memory models.dev catalog so tests
+// do not unmarshal the on-disk catalog on every request.
+func newTestServer(tm *team.Team, store session.Store, safety servesafety.Resolved, workingDir string) *server {
+	srv := newServer(tm, "root", store, safety, workingDir)
+	srv.modelStore = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	return srv
+}
+
+// testRuntimeConfig returns a RuntimeConfig with an in-memory models.dev store
+// and dummy API key so tests can run in parallel without touching disk or env.
+func testRuntimeConfig() *config.RuntimeConfig {
+	return &config.RuntimeConfig{
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "DUMMY"}),
+	}
 }
 
 type testServer struct {
@@ -184,13 +266,18 @@ func startServer(t *testing.T, tm *team.Team, store session.Store, options RunOp
 	return startServerWithSafety(t, tm, store, session.SafetyPolicyAutonomous, options)
 }
 
-func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions) *testServer {
+// setup adjusts the server before its handler is built.
+func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions, setup ...func(*server)) *testServer {
 	t.Helper()
 
 	ln := listen(t)
-	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
+	srv := newTestServer(tm, store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
+	for _, f := range setup {
+		f(srv)
+	}
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 
@@ -374,9 +461,10 @@ func readEvents(r io.Reader, onEvent func(wireEvent)) ([]wireEvent, error) {
 }
 
 // render turns wire events into comparable lines such as
-// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events and timestamps
-// are dropped, and runtime-generated message IDs are replaced by m1, m2, ...
-// in order of appearance.
+// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events, timestamps,
+// the version declaration and token usage (see conformance_test.go) are
+// dropped, and runtime-generated message IDs are replaced by m1, m2, ... in
+// order of appearance.
 func render(events []wireEvent) []string {
 	aliases := map[string]string{}
 	alias := func(id string) string {
@@ -400,7 +488,7 @@ func render(events []wireEvent) []string {
 		}
 		keys := make([]string, 0, len(event))
 		for key := range event {
-			if key != "type" && key != "timestamp" {
+			if key != "type" && key != "timestamp" && key != "protocolVersion" && key != "usage" {
 				keys = append(keys, key)
 			}
 		}

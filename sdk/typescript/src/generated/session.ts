@@ -2,14 +2,14 @@
 
 import type { ChatMessage, CompactionResult, Usage } from './chat.ts';
 
-/** Go: pkg/session/session.go Assertion */
+/** Go: pkg/session/eval_types.go Assertion */
 export interface Assertion {
   name: string;
   type: string;
   value: string;
 }
 
-/** Go: pkg/session/session.go AssertionResult */
+/** Go: pkg/session/eval_types.go AssertionResult */
 export interface AssertionResult {
   name: string;
   type: string;
@@ -17,7 +17,7 @@ export interface AssertionResult {
   reason?: string;
 }
 
-/** Go: pkg/session/session.go AssertionsCheck */
+/** Go: pkg/session/eval_types.go AssertionsCheck */
 export interface AssertionsCheck {
   passed: boolean;
   passed_count: number;
@@ -34,7 +34,7 @@ export interface AuxiliaryUsage {
   cost?: number;
 }
 
-/** Go: pkg/session/session.go EvalCriteria */
+/** Go: pkg/session/eval_types.go EvalCriteria */
 export interface EvalCriteria {
   relevance: string[] | null;
   assertions?: Assertion[];
@@ -44,7 +44,7 @@ export interface EvalCriteria {
   image?: string;
 }
 
-/** Go: pkg/session/session.go EvalResult */
+/** Go: pkg/session/eval_types.go EvalResult */
 export interface EvalResult {
   passed: boolean;
   successes?: string[];
@@ -56,7 +56,7 @@ export interface EvalResult {
   termination?: Termination;
 }
 
-/** Go: pkg/session/session.go EvalResultChecks */
+/** Go: pkg/session/eval_types.go EvalResultChecks */
 export interface EvalResultChecks {
   size?: SizeCheck;
   tool_calls?: ToolCallsCheck;
@@ -75,7 +75,7 @@ export interface Evaluation {
   created_at: string;
 }
 
-/** Go: pkg/session/session.go InstructionContextState */
+/** Go: pkg/session/instruction_context.go InstructionContextState */
 export interface InstructionContextState {
   epoch_start: number;
   order?: string[];
@@ -84,13 +84,13 @@ export interface InstructionContextState {
   updates?: InstructionUpdate[];
 }
 
-/** Go: pkg/session/session.go InstructionUpdate */
+/** Go: pkg/session/instruction_context.go InstructionUpdate */
 export interface InstructionUpdate {
   position: number;
   content: string;
 }
 
-/** Go: pkg/session/session.go InstructionValue */
+/** Go: pkg/session/instruction_context.go InstructionValue */
 export interface InstructionValue {
   path?: string;
   hash: string;
@@ -109,22 +109,24 @@ export interface Item {
   auxiliary_usage?: AuxiliaryUsage;
   routing_decision?: RoutingDecision;
   termination?: Termination;
+  compaction_id?: string;
   summary?: string;
   first_kept_entry?: number;
   cost?: number;
+  unpriced?: boolean;
   model?: string;
   usage?: Usage;
   compaction?: CompactionResult;
 }
 
-/** Go: pkg/session/session.go PermissionsConfig */
+/** Go: pkg/session/safety_policy.go PermissionsConfig */
 export interface PermissionsConfig {
   allow?: string[];
   ask?: string[];
   deny?: string[];
 }
 
-/** Go: pkg/session/session.go RelevanceCheck */
+/** Go: pkg/session/eval_types.go RelevanceCheck */
 export interface RelevanceCheck {
   passed: boolean;
   passed_count: number;
@@ -132,7 +134,7 @@ export interface RelevanceCheck {
   results: RelevanceCriterionResult[] | null;
 }
 
-/** Go: pkg/session/session.go RelevanceCriterionResult */
+/** Go: pkg/session/eval_types.go RelevanceCriterionResult */
 export interface RelevanceCriterionResult {
   criterion: string;
   passed: boolean;
@@ -158,7 +160,7 @@ export interface RoutingDecision {
   created_at: string;
 }
 
-/** Go: pkg/session/session.go SafetyPolicy */
+/** Go: pkg/session/safety_policy.go SafetyPolicy */
 export type SafetyPolicy =
   | 'strict'
   | 'balanced'
@@ -218,7 +220,7 @@ export interface SessionMessage {
   implicit?: boolean;
 }
 
-/** Go: pkg/session/session.go SizeCheck */
+/** Go: pkg/session/eval_types.go SizeCheck */
 export interface SizeCheck {
   passed: boolean;
   actual: string;
@@ -236,7 +238,7 @@ export interface Termination {
   message?: string;
 }
 
-/** Go: pkg/session/session.go ToolCallsCheck */
+/** Go: pkg/session/eval_types.go ToolCallsCheck */
 export interface ToolCallsCheck {
   passed: boolean;
   score: number;

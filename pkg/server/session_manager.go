@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -37,6 +36,7 @@ import (
 )
 
 type activeRuntimes struct {
+	mcpApps bool
 	runtime runtime.Runtime
 	// team is the team the server built for this runtime (RunSession), stopped on deletion.
 	// Nil for attached runtimes: their embedder owns the team.
@@ -46,18 +46,17 @@ type activeRuntimes struct {
 	session  *session.Session        // The actual session object used by the runtime
 	titleGen *sessiontitle.Generator // Title generator (includes fallback models)
 
-	snapshotBoundary sync.Mutex  // Separates idle snapshot ownership from live turn state.
-	streaming        sync.Mutex  // Held while a RunStream is in progress; serialises concurrent requests
-	modelSwitch      sync.Mutex  // Serialises model changes with manager-owned session persistence
-	deleting         atomic.Bool // Set before deletion waits for an in-flight model transaction
-	closing          atomic.Bool // Set when the owning view detached; the entry stays registered until the stream releases streaming (see RuntimeAttachment.Detach).
+	state attachmentState
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
 // control plane.
 type SessionManager struct {
+	mcpApps         bool
 	runtimeSessions *concurrent.Map[string, *activeRuntimes]
 	deletedSessions *concurrent.Map[string, *activeRuntimes]
+	attachments     *attachmentCoordinator
+	attachmentsOnce sync.Once
 	eventLogs       *concurrent.Map[string, *pumpedEventLog]
 	sessionStore    session.Store
 	Sources         config.Sources
@@ -78,6 +77,16 @@ type SessionManager struct {
 
 	// beforeRunModelSwitch is a test seam for the RunSession lock boundary.
 	beforeRunModelSwitch func()
+	// afterStoreDelete is a test seam for the gap between the store delete and
+	// the manager teardown in DeleteSession.
+	afterStoreDelete func()
+
+	// onDetachDeleteSkip runs right after finishDetach left a closing
+	// attachment registered because a delete is in flight: the earliest point
+	// that delete can complete. Test seam.
+	onDetachDeleteSkip func()
+	// onDetachDrain runs when a modelSwitch drain goroutine is spawned.
+	onDetachDrain func()
 
 	// beforePersistActiveSession is a test seam for the persistence lock boundary.
 	beforePersistActiveSession func()
@@ -140,6 +149,8 @@ type SessionManager struct {
 	// caller-supplied Idempotency-Key, so a retried request that already
 	// landed is not delivered twice. Created lazily per session.
 	followUpKeys *concurrent.Map[string, *idempotencyCache]
+
+	titleJobs sessiontitle.Coordinator
 }
 
 // EventSource pushes session events to send for the lifetime of ctx. The
@@ -203,12 +214,57 @@ func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore
 		runConfig:             runConfig,
 		sessionReady:          make(chan struct{}),
 	}
+	sm.attachmentCoord()
 
 	for _, opt := range opts {
 		opt(sm)
 	}
 
 	return sm
+}
+
+func (sm *SessionManager) attachmentCoord() *attachmentCoordinator {
+	sm.attachmentsOnce.Do(func() {
+		sm.attachments = newAttachmentCoordinator(&sm.mux, sm.runtimeSessions, attachmentHooks{
+			registerRecall: sm.registerRecallHandler,
+			hasActiveTitleJob: func(sessionID string, rs *activeRuntimes) bool {
+				return sm.titleJobs.HasOwner(sessionID, rs)
+			},
+			cancelTitleJob: func(sessionID string, rs *activeRuntimes) {
+				sm.titleJobs.CancelOwner(sessionID, rs)
+			},
+			detachResources: func(sessionID string) {
+				if sm.followUpInjectors != nil {
+					sm.followUpInjectors.Delete(sessionID)
+				}
+				if sm.followUpKeys != nil {
+					sm.followUpKeys.Delete(sessionID)
+				}
+				sm.detachEventLog(sessionID)
+			},
+			dropResources: func(sessionID string) {
+				sm.dropEventLog(sessionID)
+				if sm.followUpInjectors != nil {
+					sm.followUpInjectors.Delete(sessionID)
+				}
+				if sm.followUpKeys != nil {
+					sm.followUpKeys.Delete(sessionID)
+				}
+			},
+			markReady: sm.markReady,
+			onDetachDrain: func() {
+				if sm.onDetachDrain != nil {
+					sm.onDetachDrain()
+				}
+			},
+			onDetachDeleteSkip: func() {
+				if sm.onDetachDeleteSkip != nil {
+					sm.onDetachDeleteSkip()
+				}
+			},
+		})
+	})
+	return sm.attachments
 }
 
 func (sm *SessionManager) markReady() {
@@ -372,6 +428,15 @@ func (sm *SessionManager) appendSessionEvent(sessionID string, event any) {
 	}
 }
 
+// Only API-owned runtimes may create a replay log. Attached views own their log's lifetime.
+func (sm *SessionManager) appendTitleEvent(rs *activeRuntimes, id string, event runtime.Event) {
+	if rs.done == nil {
+		sm.appendSessionEvent(id, event)
+	} else if pe, ok := sm.eventLogs.Load(id); ok {
+		pe.log.append(event)
+	}
+}
+
 // sessionElicitationSink returns the OnElicitationRequest handler that
 // runtimeForSession registers on every API/server-created runtime: it
 // appends the event to sessionID's (lazily created) event log, giving
@@ -474,126 +539,19 @@ func (sm *SessionManager) StreamEvents(ctx context.Context, sessionID string, si
 // (see RuntimeAttachment.Detach), so a view closing must detach through the
 // handle it attached rather than through the session ID.
 func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, rt runtime.Runtime, sess *session.Session) *RuntimeAttachment {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	rs := &activeRuntimes{
-		runtime: rt,
-		done:    ctx.Done(),
-		cancel:  cancel,
-		session: sess,
-	}
-	// Serialise the registration with Detach/finishDetach: a detach for a
-	// previous attachment must observe either the old entry or this one, never
-	// a half-swapped state where it clears the replacement's per-ID state.
-	sm.mux.Lock()
-	sm.runtimeSessions.Store(sessionID, rs)
-	sm.mux.Unlock()
-	sm.registerRecallHandler(sessionID, rt)
-	sm.markReady()
-	return &RuntimeAttachment{sm: sm, sessionID: sessionID, rs: rs}
+	return sm.AttachRuntimeAfter(ctx, sessionID, rt, sess, nil)
 }
 
-// RuntimeAttachment is the handle returned by [SessionManager.AttachRuntime]. It
-// is the [sync.Locker] callers hold for the duration of every direct RunStream
-// call (#3590), and it identifies the attachment for
-// [RuntimeAttachment.Detach], so a cleanup that races a same-ID replacement can
-// only ever tear down the attachment it owns.
-type RuntimeAttachment struct {
-	sm        *SessionManager
-	sessionID string
-	rs        *activeRuntimes
-}
-
-// Lock implements [sync.Locker] on the attachment's stream guard.
-func (a *RuntimeAttachment) Lock() { a.rs.streaming.Lock() }
-
-// Unlock releases the attachment's stream guard. When the attachment was
-// detached while its stream was still running, this is where the manager can
-// finally drop the registration: the #3590 busy guard is no longer needed once
-// the stream has stopped.
-func (a *RuntimeAttachment) Unlock() {
-	a.rs.streaming.Unlock()
-	a.sm.finishDetach(a.sessionID, a.rs)
-}
-
-// Detach releases this attachment: the attach context is cancelled, the recall
-// handler and the follow-up injector/key cache are unregistered, and the event
-// log is torn down, while the persisted session and its history are left alone.
-// It is idempotent.
-//
-// Detach is scoped to the attachment it is called on. A same-ID
-// [SessionManager.AttachRuntime] replaces the registration, so a stale cleanup
-// for the old attachment must not touch the replacement: Detach no-ops unless
-// this attachment is still the one registered for the session ID.
-//
-// The runtimeSessions entry is not dropped until the attachment's stream has
-// stopped. AddMessage and UpdateMessage take their #3590 busy decision from that
-// entry, so deleting it while the old stream still holds the guard would let a
-// REST edit interleave with the very stream it has to be rejected against (an
-// HTTP-started stream is not stopped by canceling the attach context: RunSession
-// uses the request context). Until teardown the entry is marked closing, which
-// also makes the owning run reject new work (see runtimeActive).
-func (a *RuntimeAttachment) Detach() {
-	sm := a.sm
-	sm.mux.Lock()
-	if current, ok := sm.runtimeSessions.Load(a.sessionID); !ok || current != a.rs {
-		sm.mux.Unlock()
-		return // stale cleanup: the ID now belongs to a replacement attachment.
-	}
-	if !a.rs.closing.CompareAndSwap(false, true) {
-		sm.mux.Unlock()
-		return // an earlier Detach is already waiting for the stream to stop.
-	}
-	if a.rs.cancel != nil {
-		a.rs.cancel()
-	}
-	if setter, ok := a.rs.runtime.(recallHandlerSetter); ok {
-		setter.SetRecallHandler(nil)
-	}
-	sm.followUpInjectors.Delete(a.sessionID)
-	sm.followUpKeys.Delete(a.sessionID)
-	sm.detachEventLog(a.sessionID)
-	sm.mux.Unlock()
-
-	// With no stream in progress the attachment is gone right away; otherwise the
-	// stream's Unlock finishes the detach once the guard is released.
-	sm.finishDetach(a.sessionID, a.rs)
-}
-
-// finishDetach drops a closing attachment's runtimeSessions entry once its
-// streaming guard is released. The identity check keeps a late finish for a
-// replaced attachment from deleting its replacement.
-//
-// finishDetach only ever completes a teardown opportunistically and never
-// blocks: it uses TryLock because the guard may be held by a live stream, and
-// it is the guard's release that has to call back here. Every holder of
-// rs.streaming therefore releases it through RuntimeAttachment.Unlock or
-// unlockStream, which invoke finishDetach after Unlock; a plain streaming.Unlock
-// would drop the guard without retrying and could leak a closed attachment in
-// GET /api/sessions?active=true forever (#4909 review). This matters for
-// non-stream holders too: an idle GetSessionSnapshot/GetActiveSessions/
-// GetSessionStatus probe or an AddMessage/UpdateMessage busy check acquires the
-// same guard for a moment, so a detach that lands during one of those probes
-// must be finished by the probe's release.
-func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
-	if !rs.closing.Load() {
-		return
-	}
-	if !rs.streaming.TryLock() {
-		return // a stream is still running; its release calls finishDetach again.
-	}
-	defer rs.streaming.Unlock()
-	sm.mux.Lock()
-	defer sm.mux.Unlock()
-	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs {
-		sm.runtimeSessions.Delete(sessionID)
-	}
-}
-
-// unlockStream releases the attachment's stream guard and completes a pending
-// detach once the stream has stopped.
-func (rs *activeRuntimes) unlockStream(sm *SessionManager, sessionID string) {
-	rs.streaming.Unlock()
-	sm.finishDetach(sessionID, rs)
+// AttachRuntimeAfter is [SessionManager.AttachRuntime] for a runtime being
+// rebound from another attachment to another session: the new attachment's stream stays busy
+// until a turn still unwinding on from releases its own, so one runtime never
+// runs two turns at once. The guard is taken before the attachment is
+// published, leaving no window for an HTTP run. It does not block. A nil from
+// attaches normally.
+func (sm *SessionManager) AttachRuntimeAfter(ctx context.Context, sessionID string, rt runtime.Runtime, sess *session.Session, from *RuntimeAttachment) *RuntimeAttachment {
+	a := sm.attachmentCoord().attach(ctx, sessionID, rt, sess, from)
+	a.sm = sm
+	return a
 }
 
 // detachEventLog removes the session's event log without marking the session as
@@ -659,13 +617,7 @@ func (sm *SessionManager) GetActiveSessions() []api.SessionsResponse {
 		if rs.session == nil {
 			return true
 		}
-		streaming := !rs.streaming.TryLock()
-		if !streaming {
-			// Release through unlockStream, not a plain Unlock: if the
-			// attachment was detached while this probe held the guard, the
-			// release is what finishes the teardown (see finishDetach).
-			rs.unlockStream(sm, sessionID)
-		}
+		streaming := sm.attachmentCoord().isStreaming(sessionID, rs)
 		title := rs.session.TitleSnapshot()
 		inputTokens, outputTokens := rs.session.Usage()
 		sessions = append(sessions, api.SessionsResponse{
@@ -692,15 +644,7 @@ func (sm *SessionManager) GetSessionStatus(ctx context.Context, id string) (*api
 	}
 
 	sess := rs.session
-
-	// Probe streaming state: TryLock succeeds only when no RunStream is
-	// in progress. Immediately unlock so we don't interfere, through
-	// unlockStream so a detach that landed while this probe held the guard
-	// is finished here (see finishDetach).
-	streaming := !rs.streaming.TryLock()
-	if !streaming {
-		rs.unlockStream(sm, id)
-	}
+	streaming := sm.attachmentCoord().isStreaming(id, rs)
 
 	title := sess.TitleSnapshot()
 	inputTokens, outputTokens := sess.Usage()
@@ -732,47 +676,49 @@ func (sm *SessionManager) sessionQueueStatus(id string) (runtime.QueueStatus, bo
 func (sm *SessionManager) GetSessionSnapshot(ctx context.Context, id string) (*api.SessionSnapshotResponse, error) {
 	// Prefer the live in-memory session (it has the freshest messages and
 	// title) and fall back to the store when the session is not attached.
-	var sess *session.Session
-	streaming := false
-	agentName := ""
-	if rs, ok := sm.runtimeSessions.Load(id); ok {
-		rs.snapshotBoundary.Lock()
-		defer rs.snapshotBoundary.Unlock()
-		// Keep an idle turn stable until messages and cursor have been copied.
-		if rs.streaming.TryLock() {
-			// Release through unlockStream: this probe is not a stream (there
-			// is no later Unlock from a stream goroutine), so if the tab was
-			// detached while the snapshot held the guard, this release is the
-			// only chance to finish the teardown (#4909 review).
-			defer rs.unlockStream(sm, id)
-		} else {
+	var (
+		sess      *session.Session
+		streaming bool
+		agentName string
+		lastSeq   uint64
+		loadErr   error
+	)
+	capture := func(src *session.Session) error {
+		if src == nil {
+			var err error
+			src, err = sm.sessionStore.GetSession(ctx, id)
+			if err != nil {
+				return err
+			}
+		}
+		lastSeq, _ = sm.LastEventSeq(id)
+		sess = src.Clone()
+		// Detached background events can advance the log even between turns.
+		if seq, _ := sm.LastEventSeq(id); seq != lastSeq {
 			streaming = true
 		}
-		rs.modelSwitch.Lock()
-		defer rs.modelSwitch.Unlock()
-		sess = rs.session
-		agentName = rs.runtime.CurrentAgentName(ctx)
+		return nil
 	}
-	if sess == nil {
-		var err error
-		sess, err = sm.sessionStore.GetSession(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+	if rs, ok := sm.runtimeSessions.Load(id); ok {
+		sm.attachmentCoord().withSnapshotRead(id, rs, func(isStreaming bool) {
+			streaming = isStreaming
+			agentName = rs.runtime.CurrentAgentName(ctx)
+			loadErr = capture(rs.session)
+		})
+	} else {
+		loadErr = capture(nil)
 	}
-
-	lastSeq, _ := sm.LastEventSeq(id)
-	sess = sess.Clone()
-	// Detached background events can advance the log even between turns.
-	if seq, _ := sm.LastEventSeq(id); seq != lastSeq {
-		streaming = true
+	if loadErr != nil {
+		return nil, loadErr
 	}
 
-	title := sess.TitleSnapshot()
+	titleState := sess.TitleState()
 	inputTokens, outputTokens := sess.Usage()
 	return &api.SessionSnapshotResponse{
 		ID:            sess.ID,
-		Title:         title,
+		Title:         titleState.Title,
+		TitleVersion:  titleState.Version,
+		TitleSource:   titleState.Source,
 		CreatedAt:     sess.CreatedAt,
 		WorkingDir:    sess.WorkingDir,
 		Messages:      sess.GetAllMessages(),
@@ -785,6 +731,7 @@ func (sm *SessionManager) GetSessionSnapshot(ctx context.Context, id string) (*a
 		Agent:         agentName,
 		LastEventSeq:  lastSeq,
 		Cost:          sess.TotalCost(),
+		Unpriced:      sess.HasUnpricedUsage(),
 	}, nil
 }
 
@@ -981,20 +928,36 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 
 	// Sibling-aware title so repeated forks of the same parent get
 	// (fork 1), (fork 2), … instead of colliding on (fork 1).
-	siblings, err := sm.sessionStore.GetSessions(ctx)
+	siblingTitles, err := sm.forkSiblingTitles(ctx)
 	if err != nil {
 		return nil, err
 	}
-	siblingTitles := make([]string, 0, len(siblings))
-	for _, s := range siblings {
-		siblingTitles = append(siblingTitles, s.TitleSnapshot())
-	}
-	forked.SetTitle(session.NextForkTitle(parent.TitleSnapshot(), siblingTitles))
+	parentTitle := parent.TitleState()
+	forked.SetDerivedTitle(session.NextForkTitle(parentTitle.Title, siblingTitles), parentTitle)
 
 	if err := sm.sessionStore.AddSession(ctx, forked); err != nil {
 		return nil, err
 	}
 	return forked, nil
+}
+
+func (sm *SessionManager) forkSiblingTitles(ctx context.Context) ([]string, error) {
+	titles, err := session.GetSessionTitles(ctx, sm.sessionStore)
+	if !errors.Is(err, runtime.ErrUnsupported) {
+		return titles, err
+	}
+
+	sessions, err := sm.sessionStore.GetSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	titles = make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess.ParentID == "" {
+			titles = append(titles, sess.TitleSnapshot())
+		}
+	}
+	return titles, nil
 }
 
 // userMessageOrdinalToItemIndex maps a 0-based user-message ordinal
@@ -1082,7 +1045,7 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 		sm.mux.Unlock()
 		return err
 	}
-	sessionRuntime, active := sm.runtimeSessions.Load(sess.ID)
+	tx, active := sm.attachmentCoord().beginDeleteLocked(sess.ID)
 	if !active {
 		if err := sm.sessionStore.DeleteSession(ctx, sessionID); err != nil {
 			sm.mux.Unlock()
@@ -1090,22 +1053,23 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 		}
 		sm.finishSessionDeletion(ctx, sess.ID, nil, trackStopped)
 		sm.mux.Unlock()
+		sm.titleJobs.Cancel(sess.ID)
 		return nil
 	}
-	sessionRuntime.deleting.Store(true)
 	sm.mux.Unlock()
 
-	sessionRuntime.modelSwitch.Lock()
-	if err := sm.sessionStore.DeleteSession(ctx, sessionID); err != nil {
-		sessionRuntime.deleting.Store(false)
-		sessionRuntime.modelSwitch.Unlock()
+	if err := tx.execute(
+		func() error {
+			return sm.sessionStore.DeleteSession(ctx, sessionID)
+		},
+		sm.afterStoreDelete,
+		func(rs *activeRuntimes) {
+			sm.finishSessionDeletion(ctx, sess.ID, rs, trackStopped)
+		},
+	); err != nil {
 		return err
 	}
-	sessionRuntime.modelSwitch.Unlock()
-
-	sm.mux.Lock()
-	defer sm.mux.Unlock()
-	sm.finishSessionDeletion(ctx, sess.ID, sessionRuntime, trackStopped)
+	sm.titleJobs.Cancel(sess.ID)
 	return nil
 }
 
@@ -1121,7 +1085,9 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		// or route anymore. Attached runtimes' sinks belong to their embedder
 		// (pkg/app) and outlive this session, so they are left alone.
 		if sessionRuntime.done == nil {
-			sessionRuntime.runtime.OnElicitationRequest(nil)
+			if sub, ok := sessionRuntime.runtime.(runtime.ElicitationRequestSubscriber); ok {
+				sub.OnElicitationRequest(nil)
+			}
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
 		}
 		if sessionRuntime.cancel != nil {
@@ -1174,8 +1140,7 @@ func (sm *SessionManager) WaitStopped(ctx context.Context, sessionID string, tim
 	defer ticker.Stop()
 
 	for {
-		if rs.streaming.TryLock() {
-			rs.streaming.Unlock()
+		if rs.state.probeStreamIdle() {
 			sm.deletedSessions.Delete(sessionID)
 			return nil
 		}
@@ -1206,6 +1171,10 @@ var (
 // recorded so a bad ref does not leave an orphaned user message in the
 // history.
 func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string) (<-chan runtime.Event, error) {
+	return sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false)
+}
+
+func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string, apps bool) (<-chan runtime.Event, error) {
 	sm.mux.Lock()
 	runtimeSession, exists := sm.runtimeSessions.Load(sessionID)
 
@@ -1225,13 +1194,18 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 		var rt runtime.Runtime
 		var sessionTeam *team.Team
-		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig)
+		var opts []runtime.Opt
+		if apps {
+			opts = append(opts, runtime.WithMCPApps())
+		}
+		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig, opts...)
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
 			return nil, err
 		}
 		runtimeSession = &activeRuntimes{
+			mcpApps:  apps,
 			runtime:  rt,
 			team:     sessionTeam,
 			cancel:   cancel,
@@ -1242,7 +1216,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		sm.registerRecallHandler(sessionID, rt)
 		sm.markReady()
 	} else {
-		if runtimeSession.closing.Load() {
+		if runtimeSession.state.isClosing() {
 			// The owning view was closed and the entry is only kept until its
 			// stream stops (see RuntimeAttachment.Detach): do not start a new
 			// turn on a session that is being detached.
@@ -1257,7 +1231,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	// This prevents interleaving user messages while a tool call is in
 	// progress, which would produce a tool_use without a matching
 	// tool_result and cause provider errors.
-	if !runtimeSession.streaming.TryLock() {
+	if !runtimeSession.state.tryAcquireStream() {
 		sm.mux.Unlock()
 		cancel()
 		return nil, ErrSessionBusy
@@ -1276,72 +1250,75 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	if sm.beforeRunModelSwitch != nil {
 		sm.beforeRunModelSwitch()
 	}
-	runtimeSession.modelSwitch.Lock()
-	defer runtimeSession.modelSwitch.Unlock()
+	var runErr error
+	runtimeSession.state.withMetadataLock(func() func(*session.Session) {
+		if !sm.attachmentCoord().isActive(sessionID, runtimeSession) {
+			runErr = ErrSessionNotRunning
+			return nil
+		}
 
-	if !sm.runtimeActive(sessionID, runtimeSession) {
-		runtimeSession.unlockStream(sm, sessionID)
-		cancel()
-		return nil, ErrSessionNotRunning
-	}
+		if exists {
+			sess = runtimeSession.session
+		}
 
-	if exists {
-		sess = runtimeSession.session
-	}
+		// Apply the model override (if any) before appending the user
+		// messages so that an invalid ref does not leave an orphaned user
+		// message in the history. The streaming and modelSwitch locks keep the
+		// runtime, persisted snapshot, live session, and rollback in one transaction.
+		var overrideAgent string
+		if modelOverride != "" {
+			overrideAgent = runtimeSession.runtime.CurrentAgentName(ctx)
+		}
+		undoModelOverride, err := sm.applyRunModelOverride(ctx, runtimeSession, overrideAgent, modelOverride)
+		if err != nil {
+			runErr = err
+			return nil
+		}
 
-	// Apply the model override (if any) before appending the user
-	// messages so that an invalid ref does not leave an orphaned user
-	// message in the history. The streaming and modelSwitch locks keep the
-	// runtime, persisted snapshot, live session, and rollback in one transaction.
-	undoModelOverride, err := sm.applyRunModelOverride(ctx, runtimeSession, modelOverride)
-	if err != nil {
-		runtimeSession.unlockStream(sm, sessionID)
-		cancel()
-		return nil, err
-	}
-
-	if modelOverride != "" {
-		if err := ctx.Err(); err != nil {
+		if modelOverride != "" {
+			if err := ctx.Err(); err != nil {
+				undoModelOverride(context.WithoutCancel(ctx))
+				runErr = err
+				return nil
+			}
+		}
+		if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, sess, messages); err != nil {
 			undoModelOverride(context.WithoutCancel(ctx))
-			runtimeSession.unlockStream(sm, sessionID)
-			cancel()
-			return nil, err
+			runErr = err
+			return nil
 		}
-	}
-	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, messages); err != nil {
-		undoModelOverride(context.WithoutCancel(ctx))
-		runtimeSession.unlockStream(sm, sessionID)
-		cancel()
-		return nil, err
-	}
 
-	// Now that we hold the streaming lock, it is safe to mutate the session.
-	// Collect user messages for potential title generation
-	var userMessages []string
-	for _, msg := range messages {
-		sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
-		if msg.Content != "" {
-			userMessages = append(userMessages, msg.Content)
+		// Now that we hold the streaming lock, it is safe to mutate the session.
+		for _, msg := range messages {
+			sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
 		}
-	}
 
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		undoModelOverride(context.WithoutCancel(ctx))
-		runtimeSession.unlockStream(sm, sessionID)
+		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+			undoModelOverride(context.WithoutCancel(ctx))
+			runErr = err
+			return nil
+		}
+
+		// Update the session pointer so the runtime sees the latest messages.
+		runtimeSession.session = sess
+		if modelOverride != "" {
+			return func(s *session.Session) { s.SetAgentModelOverride(overrideAgent, modelOverride) }
+		}
+		return nil
+	})
+	if runErr != nil {
+		sm.attachmentCoord().releaseStream(sessionID, runtimeSession)
 		cancel()
-		return nil, err
+		return nil, runErr
 	}
-
-	// Update the session pointer so the runtime sees the latest messages.
-	runtimeSession.session = sess
 
 	streamChan := make(chan runtime.Event)
 
-	// Snapshot the title under sess.mu before launching the goroutine: both
-	// UpdateSessionTitle and a previous run's still-in-flight generateTitle
-	// write sess.Title via SetTitle, concurrently with this read.
-	titleToEmit := sess.TitleSnapshot()
-	needsTitle := titleToEmit == "" && len(userMessages) > 0 && titleGen != nil
+	startState := sess.TitleState()
+	rootStarted := make(chan struct{})
+	// Room for an initial title and the refinement it can chain into.
+	titleEvents := make(chan runtime.Event, 2)
+	titleStarted := sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 
 	go func() {
 		// Defers run LIFO: close(streamChan) last, so by the time the
@@ -1351,20 +1328,15 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		// see ErrSessionBusy.
 		defer close(streamChan)
 		defer cancel()
-		defer runtimeSession.unlockStream(sm, sessionID)
+		defer sm.attachmentCoord().releaseStream(sessionID, runtimeSession)
+		// A stream can end without a root start, including on cancellation.
+		releaseTitle := sync.OnceFunc(func() { close(rootStarted) })
+		defer releaseTitle()
 
-		var titleEvents <-chan runtime.Event
-		if needsTitle {
-			ch := make(chan runtime.Event, 1)
-			titleEvents = ch
-			go func() {
-				defer close(ch)
-				sm.generateTitle(ctx, sess, titleGen, userMessages, ch)
-			}()
-		} else if titleToEmit != "" {
+		if startState.Title != "" {
 			// Re-emit the existing title so late-joining SSE consumers
 			// and boards can pick it up without an extra API call.
-			if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitle(sess.ID, titleToEmit)) {
+			if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitleVersioned(sess.ID, startState.Title, startState.Version, startState.Source)) {
 				return
 			}
 		}
@@ -1378,9 +1350,8 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		}(stream)
 		for stream != nil {
 			select {
-			case event, ok := <-titleEvents:
-				titleEvents = nil
-				if ok && !sendStreamEvent(streamCtx, streamChan, event) {
+			case event := <-titleEvents:
+				if !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
 			case event, ok := <-stream:
@@ -1388,21 +1359,38 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 					stream = nil
 					continue
 				}
+				if _, isApp := event.(*runtime.MCPAppEvent); isApp && !apps {
+					continue
+				}
 				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
+				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
+					releaseTitle()
+					if !titleStarted && (runtimeSession.done == nil || titleGen != nil) && !sm.titleJobs.HasSpinnerForOwner(sess.ID, runtimeSession) && sess.TitleSnapshot() == "" {
+						event := runtime.SessionTitle(sess.ID, "")
+						sm.appendTitleEvent(runtimeSession, sess.ID, event)
+						if !sendStreamEvent(streamCtx, streamChan, event) {
+							return
+						}
+					}
+				}
 			}
 		}
-
-		// Forward a title that completed alongside the runtime without waiting
-		// for a slow title provider before finalizing the stream.
-		select {
-		case event, ok := <-titleEvents:
-			if ok && !sendStreamEvent(streamCtx, streamChan, event) {
-				return
+		// Later results remain available on the session's replay log.
+	drain:
+		for {
+			select {
+			case event := <-titleEvents:
+				if !sendStreamEvent(streamCtx, streamChan, event) {
+					return
+				}
+			default:
+				break drain
 			}
-		default:
 		}
+		// Steer and follow-up messages can reach the refinement turn mid-stream.
+		sm.titleJobs.StartRefinement(ctx, sess, runtimeSession.titleGen, sm.sessionStore, sm.autoTitleHooks(runtimeSession, sess, rootStarted, titleEvents))
 
 		if err := sm.persistActiveSession(ctx, sessionID, runtimeSession, sess); err != nil {
 			return
@@ -1421,14 +1409,6 @@ func sendStreamEvent(ctx context.Context, events chan<- runtime.Event, event run
 	}
 }
 
-func (sm *SessionManager) runtimeActive(sessionID string, rs *activeRuntimes) bool {
-	if rs.deleting.Load() || rs.closing.Load() {
-		return false
-	}
-	active, ok := sm.runtimeSessions.Load(sessionID)
-	return ok && active == rs
-}
-
 // ResumeSession resumes a paused session with an optional rejection reason or tool name.
 func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirmation, reason, toolName string) error {
 	rt, exists := sm.runtimeSessions.Load(sessionID)
@@ -1436,48 +1416,70 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 		return errors.New("session not found")
 	}
 
-	rt.modelSwitch.Lock()
-	defer rt.modelSwitch.Unlock()
-	if !sm.runtimeActive(sessionID, rt) {
-		return ErrSessionNotRunning
-	}
+	var resumeErr error
+	rt.state.withMetadataLock(func() func(*session.Session) {
+		if !sm.attachmentCoord().isActive(sessionID, rt) {
+			resumeErr = ErrSessionNotRunning
+			return nil
+		}
 
-	// Mirror + persist mid-turn session mutations synchronously —
-	// PersistenceObserver only persists on OnRunStart. Legacy verbs
-	// (approve-session, approve-safe, approve-safer) are normalized
-	// so old clients keep working.
-	resumeType := runtime.NormalizeResumeType(runtime.ResumeType(confirmation))
-	if rt.session != nil {
-		mutated := false
-		switch resumeType {
-		case runtime.ResumeTypeApproveBalanced:
-			rt.session.SetSafetyPolicy(session.SafetyPolicyBalanced)
-			mutated = true
-		case runtime.ResumeTypeApproveAutonomous:
-			rt.session.SetSafetyPolicy(session.SafetyPolicyAutonomous)
-			mutated = true
-		case runtime.ResumeTypeApproveTool:
-			// Skip when toolName is empty — the dispatcher's own
-			// fallback (pending tool call name) isn't reachable here.
-			if toolName != "" {
-				rt.session.AppendPermissionAllow(toolName)
-				mutated = true
+		// Mirror + persist mid-turn session mutations synchronously — the
+		// runtime only stores session metadata when a run starts. Legacy verbs
+		// (approve-session, approve-safe, approve-safer) are normalized
+		// so old clients keep working.
+		resumeType := runtime.NormalizeResumeType(runtime.ResumeType(confirmation))
+		var committed func(*session.Session)
+		if rt.session != nil {
+			var (
+				rollback    func()
+				applyCommit func(*session.Session)
+			)
+			switch resumeType {
+			case runtime.ResumeTypeApproveBalanced:
+				oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
+				rt.session.SetSafetyPolicy(session.SafetyPolicyBalanced)
+				rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
+				applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyBalanced) }
+			case runtime.ResumeTypeApproveAutonomous:
+				oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
+				rt.session.SetSafetyPolicy(session.SafetyPolicyAutonomous)
+				rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
+				applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyAutonomous) }
+			case runtime.ResumeTypeApproveTool:
+				// Skip when toolName is empty — the dispatcher's own
+				// fallback (pending tool call name) isn't reachable here.
+				if toolName != "" {
+					oldPerms := rt.session.ClonePermissions()
+					rt.session.AppendPermissionAllow(toolName)
+					rollback = func() { rt.session.SetPermissions(oldPerms) }
+					applyCommit = func(s *session.Session) { s.AppendPermissionAllow(toolName) }
+				}
+			}
+			if applyCommit != nil {
+				if err := sm.sessionStore.UpdateSession(ctx, rt.session); err != nil {
+					if rollback != nil {
+						rollback()
+					}
+					slog.WarnContext(ctx, "failed to persist mid-turn session state",
+						"session_id", sessionID, "confirmation", confirmation, "err", err)
+					// The session-wide verbs make the runtime reapply the change
+					// to the live session, which would undo the rollback. Approve
+					// only the pending call.
+					resumeType = runtime.ResumeTypeApprove
+				} else {
+					committed = applyCommit
+				}
 			}
 		}
-		if mutated {
-			if err := sm.sessionStore.UpdateSession(ctx, rt.session); err != nil {
-				slog.WarnContext(ctx, "failed to persist mid-turn session state",
-					"session_id", sessionID, "confirmation", confirmation, "err", err)
-			}
-		}
-	}
 
-	rt.runtime.Resume(ctx, runtime.ResumeRequest{
-		Type:     resumeType,
-		Reason:   reason,
-		ToolName: toolName,
+		rt.runtime.Resume(ctx, runtime.ResumeRequest{
+			Type:     resumeType,
+			Reason:   reason,
+			ToolName: toolName,
+		})
+		return committed
 	})
-	return nil
+	return resumeErr
 }
 
 // SteerSession enqueues user messages for mid-turn injection into a running
@@ -1486,7 +1488,7 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 // is not actively running or if the steer buffer is full.
 func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, messages []api.Message) error {
 	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.closing.Load() {
+	if !exists || rt.state.isClosing() {
 		return ErrSessionNotRunning
 	}
 
@@ -1524,7 +1526,7 @@ func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, me
 // stream; the returned boolean indicates whether a stream is active.
 func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string, messages []api.Message, idempotencyKey string) (streaming, duplicate bool, err error) {
 	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.closing.Load() {
+	if !exists || rt.state.isClosing() {
 		return false, false, ErrSessionNotRunning
 	}
 
@@ -1560,73 +1562,69 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 		}
 	}
 
-	// Probe streaming state so the caller knows whether the follow-up
-	// will be consumed by the current turn or sit idle until the next.
-	// unlockStream (not a plain Unlock) also completes a detach that landed
-	// while this probe held the guard (see finishDetach).
-	streaming = !rt.streaming.TryLock()
-	if !streaming {
-		rt.unlockStream(sm, sessionID)
-	}
+	streaming = sm.attachmentCoord().isStreaming(sessionID, rt)
 
 	return streaming, false, nil
 }
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
 	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		inject(ctx, msg.Content)
+		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
 		return nil
 	}
 
 	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.closing.Load() {
+	if !exists || rt.state.isClosing() {
 		return ErrSessionNotRunning
 	}
-	rt.snapshotBoundary.Lock()
-	acquired := rt.streaming.TryLock()
-	rt.snapshotBoundary.Unlock()
-	if !acquired {
+	if !rt.state.tryAcquireStreamAtSnapshotBoundary() {
 		return rt.runtime.Steer(ctx, msg)
 	}
 
 	runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
-	rt.modelSwitch.Lock()
-	if !sm.runtimeActive(sessionID, rt) {
-		rt.modelSwitch.Unlock()
-		rt.unlockStream(sm, sessionID)
-		runCancel()
-		return ErrSessionNotRunning
-	}
-	sess := rt.session
-	if sess == nil {
-		var err error
-		sess, err = sm.sessionStore.GetSession(ctx, sessionID)
-		if err != nil {
-			rt.modelSwitch.Unlock()
-			rt.unlockStream(sm, sessionID)
-			runCancel()
-			return err
+	var (
+		sess      *session.Session
+		recallErr error
+	)
+	rt.state.withMetadataLock(func() func(*session.Session) {
+		if !sm.attachmentCoord().isActive(sessionID, rt) {
+			recallErr = ErrSessionNotRunning
+			return nil
 		}
-	}
-	sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		rt.modelSwitch.Unlock()
-		rt.unlockStream(sm, sessionID)
+		sess = rt.session
+		if sess == nil {
+			var err error
+			sess, err = sm.sessionStore.GetSession(ctx, sessionID)
+			if err != nil {
+				recallErr = err
+				return nil
+			}
+		}
+		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+		recalled.Message.Recall = msg.Recall
+		sess.AddMessage(recalled)
+		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+			recallErr = err
+			return nil
+		}
+		rt.session = sess
+		// Same rule as RunSession: never clobber an attached runtime's
+		// attach-lifetime cancel with a per-stream cancel.
+		if rt.done == nil {
+			rt.cancel = runCancel
+		}
+		return nil
+	})
+	if recallErr != nil {
+		sm.attachmentCoord().releaseStream(sessionID, rt)
 		runCancel()
-		return err
+		return recallErr
 	}
-	rt.session = sess
-	// Same rule as RunSession: never clobber an attached runtime's
-	// attach-lifetime cancel with a per-stream cancel.
-	if rt.done == nil {
-		rt.cancel = runCancel
-	}
-	rt.modelSwitch.Unlock()
 
 	sm.ensureEventLog(sessionID)
 	_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
 	go func() {
-		defer rt.unlockStream(sm, sessionID)
+		defer sm.attachmentCoord().releaseStream(sessionID, rt)
 		defer runCancel()
 		// Merge before appending so replay sequence numbers name merged events.
 		// The log must still get the events emitted while the run is torn
@@ -1639,6 +1637,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			// twice (#3584).
 			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 				continue
+			}
+			if _, app := event.(*runtime.MCPAppEvent); app {
+				continue // Host-only payloads never enter the replay log.
 			}
 			sm.appendSessionEvent(sessionID, event)
 		}
@@ -1678,6 +1679,9 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 			sess.ToggleYolo()
 		}, func() {
 			sess.ToggleYolo()
+		}, func() func(*session.Session) {
+			policy, prior := sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
+			return func(s *session.Session) { s.RestoreSafetyState(policy, prior) }
 		})
 	}
 	defer sm.mux.Unlock()
@@ -1700,9 +1704,15 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
+		var oldPolicy, oldPrior session.SafetyPolicy
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			oldPolicy, oldPrior = sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			sess.SetSafetyPolicy(policy)
-		}, nil)
+		}, func() {
+			sess.RestoreSafetyState(oldPolicy, oldPrior)
+		}, func() func(*session.Session) {
+			return func(s *session.Session) { s.SetSafetyPolicy(policy) }
+		})
 	}
 	defer sm.mux.Unlock()
 
@@ -1721,9 +1731,16 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
+		var oldPerms *session.PermissionsConfig
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			oldPerms = sess.ClonePermissions()
 			sess.SetPermissions(perms)
-		}, nil)
+		}, func() {
+			sess.SetPermissions(oldPerms)
+		}, func() func(*session.Session) {
+			cloned := perms.Clone()
+			return func(s *session.Session) { s.SetPermissions(cloned) }
+		})
 	}
 	defer sm.mux.Unlock()
 
@@ -1736,92 +1753,154 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 }
 
 func (sm *SessionManager) persistActiveSession(ctx context.Context, sessionID string, rt *activeRuntimes, sess *session.Session) error {
-	return sm.updateActiveSession(ctx, sessionID, rt, sess, nil, nil)
+	return sm.updateActiveSession(ctx, sessionID, rt, sess, nil, nil, nil)
 }
 
-func (sm *SessionManager) updateActiveSession(ctx context.Context, sessionID string, rt *activeRuntimes, sess *session.Session, update, rollback func()) error {
+func (sm *SessionManager) updateActiveSession(ctx context.Context, sessionID string, rt *activeRuntimes, sess *session.Session, update, rollback func(), commit func() func(*session.Session)) error {
 	if sm.beforePersistActiveSession != nil {
 		sm.beforePersistActiveSession()
 	}
-	rt.modelSwitch.Lock()
-	defer rt.modelSwitch.Unlock()
-	if !sm.runtimeActive(sessionID, rt) || rt.session != sess {
-		return ErrSessionNotRunning
-	}
-	if update != nil {
-		update()
-	}
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		if rollback != nil {
-			rollback()
+	var updateErr error
+	rt.state.withMetadataLock(func() func(*session.Session) {
+		if !sm.attachmentCoord().isActive(sessionID, rt) || rt.session != sess {
+			updateErr = ErrSessionNotRunning
+			return nil
 		}
-		return err
-	}
-	return nil
+		if update != nil {
+			update()
+		}
+		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+			if rollback != nil {
+				rollback()
+			}
+			updateErr = err
+			return nil
+		}
+		if commit != nil {
+			return commit()
+		}
+		return nil
+	})
+	return updateErr
 }
 
 // UpdateSessionTitle updates the title for a session.
-// If the session is actively running, it also updates the in-memory session
-// object to prevent subsequent runtime saves from overwriting the title.
 func (sm *SessionManager) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	_, err := sm.UpdateSessionTitleWithState(ctx, sessionID, title)
+	return err
+}
+
+// UpdateSessionTitleWithState updates the title for a session as manual and
+// returns the committed title state.
+func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (session.TitleState, error) {
 	sm.mux.Lock()
 	rt, active := sm.runtimeSessions.Load(sessionID)
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
-		slog.DebugContext(ctx, "Updated title for active session", "session_id", sessionID, "title", title)
-		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
-			sess.SetTitle(title)
-		}, nil)
+		if sm.beforePersistActiveSession != nil {
+			sm.beforePersistActiveSession()
+		}
+		var (
+			st  session.TitleState
+			err error
+		)
+		rt.state.withMetadataLock(func() func(*session.Session) {
+			if !sm.attachmentCoord().isActive(sessionID, rt) || rt.session != sess {
+				err = ErrSessionNotRunning
+				return nil
+			}
+
+			st, err = sess.RenameTitle(ctx, sm.sessionStore, title)
+			if err != nil {
+				return nil
+			}
+			sm.titleJobs.Cancel(sessionID)
+			sm.appendTitleEvent(rt, sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
+			return func(s *session.Session) { s.MergeTitleState(st) }
+		})
+		return st, err
 	}
 	defer sm.mux.Unlock()
 
-	// Session is not actively running, load from store and update
 	sess, err := sm.sessionStore.GetSession(ctx, sessionID)
 	if err != nil {
-		return err
+		return session.TitleState{}, err
 	}
-
-	sess.SetTitle(title)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	st, _, err := sess.SaveManualTitle(ctx, sm.sessionStore, title, -1)
+	return st, err
 }
 
-// generateTitle generates a title for a session using the sessiontitle package.
-// The generated title is stored in the session and persisted to the store.
-// A SessionTitleEvent is emitted to notify clients.
-func (sm *SessionManager) generateTitle(ctx context.Context, sess *session.Session, gen *sessiontitle.Generator, userMessages []string, events chan<- runtime.Event) {
-	if gen == nil || len(userMessages) == 0 {
-		return
-	}
+// startAutoTitle starts an eligible title job. API-owned sessions get their
+// replay log now so clients can tail /events while the job runs.
+func (sm *SessionManager) startAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) bool {
+	return sm.titleJobs.StartAuto(ctx, sess, rs.titleGen, sm.sessionStore, sm.autoTitleHooks(rs, sess, rootStarted, events))
+}
 
-	title, err := gen.Generate(ctx, sess.ID, userMessages)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
-		return
+func (sm *SessionManager) autoTitleHooks(rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) sessiontitle.Hooks {
+	publish := func(event runtime.Event) {
+		sm.appendTitleEvent(rs, sess.ID, event)
+		select {
+		case events <- event:
+		default: // No turn stream left to read it; the replay log has it.
+		}
 	}
-
-	if title == "" {
-		return
-	}
-
-	// Persist only while this exact live session remains active.
-	rs, ok := sm.runtimeSessions.Load(sess.ID)
-	if !ok || sm.updateActiveSession(ctx, sess.ID, rs, sess, func() {
-		sess.SetTitle(title)
-	}, nil) != nil {
-		return
-	}
-
-	// Emit the title event
-	select {
-	case events <- runtime.SessionTitle(sess.ID, title):
-		slog.DebugContext(ctx, "Generated and emitted session title", "session_id", sess.ID, "title", title)
-	case <-ctx.Done():
-		slog.DebugContext(ctx, "Context cancelled while emitting title event", "session_id", sess.ID)
+	return sessiontitle.Hooks{
+		Owner: rs,
+		OnStart: func() {
+			if rs.done == nil {
+				sm.ensureEventLog(sess.ID)
+			}
+		},
+		Persist: func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, _ func() (session.TitleState, bool)) bool {
+			if sm.beforePersistActiveSession != nil {
+				sm.beforePersistActiveSession()
+			}
+			ok := true
+			rs.state.withMetadataLock(func() func(*session.Session) {
+				if ctx.Err() != nil || !sm.attachmentCoord().isActive(sess.ID, rs) || rs.session != sess {
+					ok = false
+					return nil
+				}
+				state, applied, err := save()
+				if err != nil {
+					slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
+				}
+				if applied {
+					onCommitted(state)
+					ok = sm.attachmentCoord().isActive(sess.ID, rs)
+					return func(s *session.Session) { s.MergeTitleState(state) }
+				}
+				return nil
+			})
+			return ok
+		},
+		WaitClear: func(ctx context.Context) bool {
+			// A clear sent before the root stream starts would leave its spinner running.
+			select {
+			case <-rootStarted:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+		Clear: func(ctx context.Context, doClear func() (session.TitleState, bool)) {
+			rs.state.withMetadataRead(func() {
+				if ctx.Err() == nil && sm.attachmentCoord().isActive(sess.ID, rs) && rs.session == sess && sess.TitleSnapshot() == "" {
+					doClear()
+				}
+			})
+		},
+		OnTitle: func(_ context.Context, state session.TitleState) {
+			publish(runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
+		},
+		OnClear: func(context.Context) {
+			publish(runtime.SessionTitle(sess.ID, ""))
+		},
 	}
 }
 
-func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
+func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig, extra ...runtime.Opt) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
 	// Caller (RunSession) holds sm.mux and has already verified that no
 	// active runtime exists for this session. This function is purely a
 	// constructor: it must not touch sm.runtimeSessions, otherwise it would
@@ -1857,10 +1936,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		return nil, nil, nil, err
 	}
 	currentAgent = agt.Name()
-	sess.MaxIterations = agt.MaxIterations()
-	sess.MaxConsecutiveToolCalls = agt.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = agt.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = agt.MaxToolResultTokens()
+	session.WithAgentLimits(agt)(sess)
 
 	// Select (but do not yet commit) the author-declared safety default:
 	// the selected agent's safety first, then the config-wide
@@ -1905,6 +1981,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		runtime.WithBudget(loadResult.Budget),
 		runtime.WithNamedBudgets(loadResult.Budgets, loadResult.AgentBudgets),
 	}
+	opts = append(opts, extra...)
 	newRuntime := runtime.New
 	if sm.newRuntime != nil {
 		newRuntime = sm.newRuntime
@@ -1936,7 +2013,9 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 	// creating the log if this session was never attached with
 	// RegisterEventSource) and answerable through the existing elicitation
 	// route (#3584).
-	run.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	if sub, ok := run.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	}
 	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
 
 	// Apply any stored per-agent model overrides so that a session
@@ -2088,16 +2167,16 @@ func (sm *SessionManager) resolveSource(agentFilename string) (config.Source, er
 // applyRunModelOverride applies modelRef to the runtime and live session.
 // The caller holds modelSwitch and persists the resulting session snapshot.
 // The returned undo restores both runtime and complete model state.
-func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeRuntimes, modelRef string) (undo func(context.Context), err error) {
+func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeRuntimes, agentName, modelRef string) (undo func(context.Context), err error) {
 	noop := func(context.Context) {}
 	if modelRef == "" {
 		return noop, nil
 	}
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return noop, ErrModelSwitchingNotSupported
 	}
 
-	agentName := rs.runtime.CurrentAgentName(ctx)
 	sess := rs.session
 	var previousOverrides map[string]string
 	var previousCustomModels []string
@@ -2106,7 +2185,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 	}
 	prevOverride, hadPrev := previousOverrides[agentName]
 
-	if err := rs.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
+	if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 		return noop, err
 	}
 
@@ -2119,7 +2198,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 		if !hadPrev {
 			rollback = ""
 		}
-		if rbErr := rs.runtime.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
+		if rbErr := ms.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
 			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "agent", agentName, "error", rbErr)
 		}
 		if sess != nil {
@@ -2138,7 +2217,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 // then apply switches. This keeps each message's interpretation
 // consistent regardless of how earlier messages in the same batch might
 // have mutated the runtime.
-func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, messages []api.Message) error {
+func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, sess *session.Session, messages []api.Message) error {
 	originalAgent := rt.CurrentAgentName(ctx)
 
 	type pending struct {
@@ -2151,14 +2230,14 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 		if messages[i].Role != chat.MessageRoleUser {
 			continue
 		}
-		cmd, _, ok := runtime.LookupCommand(ctx, rt, messages[i].Content)
+		cmd, _, ok := runtime.LookupSessionCommand(ctx, rt, sess, messages[i].Content)
 		if !ok || cmd.Agent == "" {
 			continue
 		}
 		switches = append(switches, pending{
 			idx:     i,
 			target:  cmd.Agent,
-			content: runtime.ResolveCommand(ctx, rt, messages[i].Content),
+			content: runtime.ResolveSessionCommand(ctx, rt, sess, messages[i].Content),
 		})
 	}
 
@@ -2183,11 +2262,12 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 // model was removed from the agent's config) must not prevent the
 // session from being resumed with the agent's default model.
 func applyStoredOverrides(ctx context.Context, sessionID string, run runtime.Runtime, overrides map[string]string) {
-	if len(overrides) == 0 || !run.SupportsModelSwitching() {
+	ms, ok := run.(runtime.ModelSwitcher)
+	if len(overrides) == 0 || !ok || !ms.SupportsModelSwitching() {
 		return
 	}
 	for agentName, modelRef := range overrides {
-		if err := run.SetAgentModel(ctx, agentName, modelRef); err != nil {
+		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 			slog.WarnContext(ctx, "Failed to apply stored model override", "session_id", sessionID, "agent", agentName, "model", modelRef, "error", err)
 		}
 	}
@@ -2201,9 +2281,13 @@ func (sm *SessionManager) GetAgentToolCount(ctx context.Context, agentFilename, 
 	if err != nil {
 		return 0, err
 	}
+	return countAgentToolsAndDispose(ctx, t, agentName)
+}
+
+func countAgentToolsAndDispose(ctx context.Context, t *team.Team, agentName string) (int, error) {
 	defer func() {
-		if stopErr := t.StopToolSets(ctx); stopErr != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", stopErr)
+		if err := t.Dispose(ctx); err != nil {
+			slog.ErrorContext(ctx, "Failed to dispose toolsets after counting agent tools", "error", err)
 		}
 	}()
 
@@ -2238,28 +2322,30 @@ func (sm *SessionManager) AddMessage(ctx context.Context, sessionID string, msg 
 	sm.mux.Lock()
 
 	rt, ok := sm.runtimeSessions.Load(sessionID)
-	if ok && !rt.streaming.TryLock() {
+	if ok && !rt.state.tryAcquireStream() {
 		sm.mux.Unlock()
 		return ErrSessionBusy
 	}
-	// The guard must be released through unlockStream so a detach that landed
+	// The guard must be released through releaseStream so a detach that landed
 	// while the busy check held it is finished (see finishDetach). Do it after
 	// sm.mux is dropped: finishDetach takes sm.mux.
 	defer func() {
 		sm.mux.Unlock()
 		if ok {
-			rt.unlockStream(sm, sessionID)
+			sm.attachmentCoord().releaseStream(sessionID, rt)
 		}
 	}()
 
-	_, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
+	rowID, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
 	if err != nil {
 		return err
 	}
 
-	// If the session is actively running, update the in-memory session
 	if ok && rt.session != nil {
-		rt.session.AddMessage(msg)
+		// A prompt without a client ID is identified by its stored row on retry.
+		live := *msg
+		live.ID = rowID
+		rt.session.AddMessage(&live)
 	}
 
 	return nil
@@ -2274,15 +2360,15 @@ func (sm *SessionManager) UpdateMessage(ctx context.Context, sessionID, msgID st
 	sm.mux.Lock()
 
 	rt, ok := sm.runtimeSessions.Load(sessionID)
-	if ok && !rt.streaming.TryLock() {
+	if ok && !rt.state.tryAcquireStream() {
 		sm.mux.Unlock()
 		return ErrSessionBusy
 	}
-	// See AddMessage: release the guard through unlockStream, after sm.mux.
+	// See AddMessage: release the guard through releaseStream, after sm.mux.
 	defer func() {
 		sm.mux.Unlock()
 		if ok {
-			rt.unlockStream(sm, sessionID)
+			sm.attachmentCoord().releaseStream(sessionID, rt)
 		}
 	}()
 
@@ -2348,7 +2434,8 @@ func (sm *SessionManager) AvailableSessionModels(ctx context.Context, sessionID 
 		return "", "", nil, ErrSessionNotRunning
 	}
 
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return "", "", nil, ErrModelSwitchingNotSupported
 	}
 
@@ -2356,20 +2443,20 @@ func (sm *SessionManager) AvailableSessionModels(ctx context.Context, sessionID 
 
 	// Model state is protected by Session.mu; modelSwitch only serializes runtime
 	// calls and store transactions for this active runtime.
-	if rs.deleting.Load() {
+	if rs.state.isDeleting() {
 		return "", "", nil, ErrSessionNotRunning
 	}
-	rs.modelSwitch.Lock()
 	current := ""
 	var customRefs []string
-	if rs.session != nil {
-		overrides, refs := rs.session.ModelStateSnapshot()
-		current = overrides[agentName]
-		customRefs = refs
-	}
-	rs.modelSwitch.Unlock()
+	rs.state.withMetadataRead(func() {
+		if rs.session != nil {
+			overrides, refs := rs.session.ModelStateSnapshot()
+			current = overrides[agentName]
+			customRefs = refs
+		}
+	})
 
-	choices := modelcatalog.DecorateModelChoices(rs.runtime.AvailableModels(ctx), current, customRefs)
+	choices := modelcatalog.DecorateModelChoices(ms.AvailableModels(ctx), current, customRefs)
 	return agentName, current, choices, nil
 }
 
@@ -2390,78 +2477,98 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 		return "", "", ErrSessionNotRunning
 	}
 
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return "", "", ErrModelSwitchingNotSupported
 	}
 
-	rs.modelSwitch.Lock()
-	defer rs.modelSwitch.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return "", "", err
-	}
-	if !sm.runtimeActive(sessionID, rs) {
-		return "", "", ErrSessionNotRunning
-	}
-
-	agentName := rs.runtime.CurrentAgentName(ctx)
-	sess := rs.session
-	var prevOverride string
-	var hadOverride bool
-	if sess != nil {
-		prevOverride, hadOverride = sess.AgentModelOverride(agentName)
-	}
-
-	if err := rs.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
-		return "", "", err
-	}
-
-	if sess == nil {
-		return agentName, modelRef, nil
-	}
-
-	if err := ctx.Err(); err != nil {
-		rollback := prevOverride
-		if !hadOverride {
-			rollback = ""
+	var (
+		agentName string
+		applied   string
+		setErr    error
+	)
+	rs.state.withMetadataLock(func() func(*session.Session) {
+		if err := ctx.Err(); err != nil {
+			setErr = err
+			return nil
 		}
-		if rbErr := rs.runtime.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); rbErr != nil {
-			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
+		if !sm.attachmentCoord().isActive(sessionID, rs) {
+			setErr = ErrSessionNotRunning
+			return nil
 		}
-		return "", "", err
+
+		agentName = rs.runtime.CurrentAgentName(ctx)
+		sess := rs.session
+		var prevOverride string
+		var hadOverride bool
+		if sess != nil {
+			prevOverride, hadOverride = sess.AgentModelOverride(agentName)
+		}
+
+		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
+			setErr = err
+			return nil
+		}
+
+		if sess == nil {
+			applied = modelRef
+			return nil
+		}
+
+		if err := ctx.Err(); err != nil {
+			rollback := prevOverride
+			if !hadOverride {
+				rollback = ""
+			}
+			if rbErr := ms.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); rbErr != nil {
+				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
+			}
+			setErr = err
+			return nil
+		}
+		if !sm.attachmentCoord().isActive(sessionID, rs) {
+			rollback := prevOverride
+			if !hadOverride {
+				rollback = ""
+			}
+			if err := ms.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); err != nil {
+				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", err)
+			}
+			setErr = ErrSessionNotRunning
+			return nil
+		}
+
+		// Persist a complete snapshot so model changes cannot discard messages or
+		// metadata added since the runtime was attached.
+		updatedSess := sess.Clone()
+		updatedSess.Origin = sess.Origin
+		updatedSess.SetAgentModelOverride(agentName, modelRef)
+
+		if err := sm.sessionStore.UpdateSession(ctx, updatedSess); err != nil {
+			rollback := prevOverride
+			if !hadOverride {
+				rollback = ""
+			}
+			if rbErr := ms.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
+				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
+			}
+			setErr = fmt.Errorf("failed to persist model override: %w", err)
+			return nil
+		}
+
+		sess.SetAgentModelOverride(agentName, modelRef)
+		if modelRef == "" {
+			rs.state.recordClearedModel(agentName)
+		}
+		applied = modelRef
+
+		slog.DebugContext(ctx, "Updated session model override", "session_id", sessionID, "agent", agentName, "model", modelRef)
+		return func(s *session.Session) { s.SetAgentModelOverride(agentName, modelRef) }
+	})
+	if setErr != nil {
+		return "", "", setErr
 	}
-	if !sm.runtimeActive(sessionID, rs) {
-		rollback := prevOverride
-		if !hadOverride {
-			rollback = ""
-		}
-		if err := rs.runtime.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); err != nil {
-			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", err)
-		}
-		return "", "", ErrSessionNotRunning
-	}
-
-	// Persist a complete snapshot so model changes cannot discard messages or
-	// metadata added since the runtime was attached.
-	updatedSess := sess.Clone()
-	updatedSess.Origin = sess.Origin
-	updatedSess.SetAgentModelOverride(agentName, modelRef)
-
-	if err := sm.sessionStore.UpdateSession(ctx, updatedSess); err != nil {
-		rollback := prevOverride
-		if !hadOverride {
-			rollback = ""
-		}
-		if rbErr := rs.runtime.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
-			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
-		}
-		return "", "", fmt.Errorf("failed to persist model override: %w", err)
-	}
-
-	sess.SetAgentModelOverride(agentName, modelRef)
-
-	slog.DebugContext(ctx, "Updated session model override", "session_id", sessionID, "agent", agentName, "model", modelRef)
-	return agentName, modelRef, nil
+	return agentName, applied, nil
 }
 
 // BatchDeleteSessions deletes multiple sessions in a single operation.

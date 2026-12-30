@@ -1,0 +1,13 @@
+{
+  "name": "lunaroute",
+  "display_name": "Lunaroute",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://gw.lunaroute.com/v1",
+  "default_model": "glm-5.3",
+  "token_env_vars": [
+    "LUNAROUTE_API_KEY"
+  ],
+  "models_dev_absent": true,
+  "priority": 90
+}

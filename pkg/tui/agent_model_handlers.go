@@ -1,0 +1,610 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	neturl "net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/browser"
+	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
+	"github.com/docker/docker-agent/pkg/modelinfo"
+	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/inspection"
+	"github.com/docker/docker-agent/pkg/shellpath"
+	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tui/components/notification"
+	"github.com/docker/docker-agent/pkg/tui/components/tool/editfile"
+	"github.com/docker/docker-agent/pkg/tui/core"
+	"github.com/docker/docker-agent/pkg/tui/dialog"
+	"github.com/docker/docker-agent/pkg/tui/messages"
+	"github.com/docker/docker-agent/pkg/tui/page/chat"
+	"github.com/docker/docker-agent/pkg/tui/service"
+	"github.com/docker/docker-agent/pkg/userconfig"
+)
+
+type modelPickerRefreshResult struct {
+	tabID       string
+	origin      chat.Page
+	application *app.App
+	result      messages.ModelPickerRefreshedMsg
+}
+
+type modelPickerRefreshEffect struct {
+	tabID       string
+	origin      chat.Page
+	application *app.App
+	inner       tea.Msg
+}
+
+// --- Agent management ---
+
+func (m *appModel) handleSwitchAgent(agentName string) (tea.Model, tea.Cmd) {
+	if agentName == m.activeTab.sessionState.CurrentAgentName() {
+		return m, nil
+	}
+
+	if err := m.application.SwitchAgent(agentName); err != nil {
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to switch to agent '%s': %v", agentName, err))
+	}
+	m.activeTab.sessionState.SetCurrentAgentName(agentName)
+	cmd := m.updateChatCmd(messages.SessionToggleChangedMsg{})
+	return m, cmd
+}
+
+// handleShowAgentDetails opens the read-only agent-details dialog for the named
+// agent, looking it up in the available-agents roster. The agent's latest
+// token-usage snapshot (if it has run) rides along so the dialog can show its
+// context usage, as does its cumulative attributed cost (if any).
+func (m *appModel) handleShowAgentDetails(agentName string) (tea.Model, tea.Cmd) {
+	for _, agent := range m.activeTab.sessionState.AvailableAgents() {
+		if agent.Name != agentName {
+			continue
+		}
+		cfg := m.application.AgentConfigInfo(m.ctx(), agentName)
+		var usage *runtime.Usage
+		if u, ok := m.activeTab.sessionState.AgentUsage(agentName); ok {
+			usage = &u
+		}
+		var cost *float64
+		if c, ok := m.activeTab.sessionState.AgentCost(agentName); ok {
+			cost = &c
+		}
+		return m, core.CmdHandler(dialog.OpenDialogMsg{
+			Model: dialog.NewAgentDetailsDialog(agent, cfg, usage, cost),
+		})
+	}
+	return m, nil
+}
+
+func (m *appModel) handleCycleAgent() (tea.Model, tea.Cmd) {
+	availableAgents := m.activeTab.sessionState.AvailableAgents()
+	if len(availableAgents) <= 1 {
+		return m, notification.InfoCmd("No other agents available")
+	}
+	currentIndex := -1
+	for i, agent := range availableAgents {
+		if agent.Name == m.activeTab.sessionState.CurrentAgentName() {
+			currentIndex = i
+			break
+		}
+	}
+	nextIndex := (currentIndex + 1) % len(availableAgents)
+	return m.handleSwitchToAgentByIndex(nextIndex)
+}
+
+func (m *appModel) handleSwitchToAgentByIndex(index int) (tea.Model, tea.Cmd) {
+	availableAgents := m.activeTab.sessionState.AvailableAgents()
+	if index >= 0 && index < len(availableAgents) {
+		agentName := availableAgents[index].Name
+		if agentName != m.activeTab.sessionState.CurrentAgentName() {
+			return m, core.CmdHandler(messages.SwitchAgentMsg{AgentName: agentName})
+		}
+	}
+	return m, nil
+}
+
+// --- Toggles ---
+
+// handleToggleYolo goes through the safety mode, not the raw ToolsApproved
+// flag, so toggle-off genuinely revokes an autonomous mode. Same contract
+// as the server's ToggleToolApproval.
+func (m *appModel) handleToggleYolo() (tea.Model, tea.Cmd) {
+	sess := m.application.Session()
+	sess.ToggleYolo()
+	m.activeTab.sessionState.SetYoloMode(sess.IsToolsApproved())
+	return m.forwardChat(messages.SessionToggleChangedMsg{})
+}
+
+// handleTogglePause toggles whether the runtime loop is paused at iteration
+// boundaries. The pause kicks in once the in-flight LLM request and its tool
+// calls finish; running /pause again resumes the loop.
+//
+// The composer footer reflects this: requesting a pause
+// while the agent is working shows "Pausing…" until the runtime emits a
+// RuntimePausedEvent at the next iteration boundary (flipping it to
+// "Paused"); requesting a pause while idle shows "Paused" immediately.
+func (m *appModel) handleTogglePause() (tea.Model, tea.Cmd) {
+	paused, supported := m.application.TogglePause()
+	switch {
+	case !supported:
+		return m, notification.InfoCmd("Pause is not supported with remote runtimes")
+	case paused:
+		if m.activeTab.chatPage.IsWorking() {
+			m.activeTab.sessionState.SetPauseState(service.PausePausing)
+			return m, notification.InfoCmd("Pausing after the current request — /pause again to resume")
+		}
+		m.activeTab.sessionState.SetPauseState(service.PausePaused)
+		return m, tea.Batch(notification.InfoCmd("Runtime paused — /pause again to resume"), m.syncComposerHeight())
+	default:
+		m.activeTab.sessionState.SetPauseState(service.PauseNone)
+		return m, tea.Batch(notification.SuccessCmd("Runtime resumed"), m.syncComposerHeight())
+	}
+}
+
+func (m *appModel) handleToggleHideToolResults() (tea.Model, tea.Cmd) {
+	return m.forwardChat(messages.ToggleHideToolResultsMsg{})
+}
+
+func (m *appModel) handleToggleSplitDiff() (tea.Model, tea.Cmd) {
+	m.activeTab.sessionState.ToggleSplitDiffView()
+	enabled := m.activeTab.sessionState.SplitDiffView()
+
+	// Persist to global userconfig
+	go persistSplitDiffView(enabled)
+
+	return m, tea.Batch(
+		m.updateChatCmd(editfile.ToggleDiffViewMsg{}),
+		m.updateChatCmd(messages.SessionToggleChangedMsg{}),
+	)
+}
+
+// persistSplitDiffView writes the current split-diff toggle to the user
+// config without blocking the UI. Errors are logged but otherwise ignored
+// because losing the persistence is non-fatal.
+func persistSplitDiffView(enabled bool) {
+	err := userconfig.Update(func(cfg *userconfig.Config) error {
+		if cfg.Settings == nil {
+			cfg.Settings = &userconfig.Settings{}
+		}
+		cfg.Settings.SplitDiffView = &enabled
+		return nil
+	})
+	if err != nil {
+		slog.Warn("Failed to persist split diff setting to userconfig", "error", err)
+	}
+}
+
+// --- Inspection & toolsets ---
+
+func (m *appModel) handleShowCostDialog() (tea.Model, tea.Cmd) {
+	sess := m.application.Session()
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewCostDialog(sess),
+	})
+}
+
+// handleShowContextDialog computes the context breakdown in a tea.Cmd
+// goroutine: the computation lists the agent's tools, which may start
+// not-yet-started toolsets (e.g. MCP servers) and block for a while, so it
+// must not run inside the Update loop. The dialog opens when the data is
+// ready, together with the live-session team view (current root plus every
+// running sub-agent session; empty for runtimes without live tracking).
+func (m *appModel) handleShowContextDialog() (tea.Model, tea.Cmd) {
+	appRef := m.application
+	ctx := m.ctx()
+	return m, func() tea.Msg {
+		breakdown, err := appRef.ContextBreakdown(ctx)
+		switch {
+		case errors.Is(err, runtime.ErrUnsupported):
+			return notification.ShowMsg{
+				Text: "Context breakdown is not supported with remote runtimes",
+				Type: notification.TypeInfo,
+			}
+		case err != nil:
+			return notification.ShowMsg{
+				Text: fmt.Sprintf("Failed to compute context breakdown: %v", err),
+				Type: notification.TypeError,
+			}
+		}
+		return dialog.OpenDialogMsg{Model: dialog.NewContextDialog(breakdown, appRef.LiveSessions(ctx)...)}
+	}
+}
+
+// handleDropAttachedFile removes an attached file from the current session
+// so it stops being shared with sub-agents and skill prompts.
+func (m *appModel) handleDropAttachedFile(path string) (tea.Model, tea.Cmd) {
+	dropped, err := m.application.DropAttachedFile(m.ctx(), path)
+	if err != nil {
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to drop attachment: %v", err))
+	}
+	return m, notification.SuccessCmd(fmt.Sprintf("Dropped %s from the session context.", filepath.Base(dropped)))
+}
+
+func (m *appModel) handleShowPermissionsDialog() (tea.Model, tea.Cmd) {
+	perms := m.application.PermissionsInfo()
+	sess := m.application.Session()
+	yoloEnabled := sess != nil && sess.IsToolsApproved()
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewPermissionsDialog(perms, yoloEnabled),
+	})
+}
+
+func (m *appModel) handleShowToolsDialog() (tea.Model, tea.Cmd) {
+	agentTools, err := m.application.CurrentAgentTools(m.ctx())
+	if err != nil {
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to load tools: %v", err))
+	}
+	// Read toolset statuses *after* CurrentAgentTools so the snapshot
+	// reflects the same Started state the user just observed (Tools()
+	// drives lazy startup of any not-yet-started toolset).
+	statuses := m.application.CurrentAgentToolsetStatuses()
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewToolsDialog(statuses, agentTools),
+	})
+}
+
+func (m *appModel) handleShowSkillsDialog() (tea.Model, tea.Cmd) {
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewSkillsDialog(m.application.CurrentAgentSkills(m.ctx())),
+	})
+}
+
+// handleRestartToolset asks the runtime to restart the named toolset.
+// The actual call can block for up to ~35s (the supervisor's
+// reconnect timeout), so we run it inside a tea.Cmd goroutine and
+// surface the result via a notification toast on completion.
+func (m *appModel) handleRestartToolset(name string) (tea.Model, tea.Cmd) {
+	if name == "" {
+		return m, notification.ErrorCmd("usage: /toolset-restart <name>")
+	}
+	appRef := m.application
+	return m, tea.Batch(
+		notification.InfoCmd(fmt.Sprintf("Restarting toolset %q…", name)),
+		func() tea.Msg {
+			if err := appRef.RestartToolset(m.ctx(), name); err != nil {
+				return notification.ShowMsg{
+					Text: fmt.Sprintf("Failed to restart %q: %v", name, err),
+					Type: notification.TypeError,
+				}
+			}
+			return notification.ShowMsg{
+				Text: fmt.Sprintf("Toolset %q restarted", name),
+				Type: notification.TypeSuccess,
+			}
+		},
+	)
+}
+
+// --- MCP prompts ---
+
+func (m *appModel) handleShowMCPPromptInput(promptName string, promptInfo any) (tea.Model, tea.Cmd) {
+	info, ok := promptInfo.(tools.PromptInfo)
+	if !ok {
+		return m, notification.ErrorCmd("Invalid prompt info")
+	}
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewMCPPromptInputDialog(promptName, info),
+	})
+}
+
+func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]string) (tea.Model, tea.Cmd) {
+	promptContent, err := m.application.ExecuteMCPPrompt(m.ctx(), promptName, arguments)
+	if err != nil {
+		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
+	}
+	// Start the turn before Bubble Tea delivers the next message in a sequence.
+	if result := m.commandResult(messages.SendMsg{Content: promptContent}); result != nil {
+		return m.Update(result)
+	}
+	return m, nil
+}
+
+// Resolved prompts can arrive after a tab switch or an in-place session reset.
+func (m *appModel) commandResult(input messages.SendMsg) tea.Msg {
+	runner := m.supervisor.ActiveRunner()
+	if runner == nil || runner.App != m.application {
+		return nil
+	}
+	return messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input}
+}
+
+// --- Model & effort pickers ---
+
+func (m *appModel) handleOpenModelPicker() (tea.Model, tea.Cmd) {
+	start := time.Now()
+	defer func() {
+		slog.Debug("TUI model picker open handled", "duration", time.Since(start))
+	}()
+	if !m.application.SupportsModelSwitching() {
+		return m, notification.InfoCmd("Model switching is not supported with remote runtimes")
+	}
+	loadStart := time.Now()
+	models := m.application.AvailableModels(m.ctx())
+	slog.Debug("TUI model picker available models loaded", "duration", time.Since(loadStart), "models", len(models))
+	if len(models) == 0 {
+		return m, notification.InfoCmd("No models available for selection")
+	}
+	dialogStart := time.Now()
+	modelDialog := dialog.NewModelPickerDialog(models)
+	slog.Debug("TUI model picker dialog built", "duration", time.Since(dialogStart), "models", len(models))
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: modelDialog,
+	})
+}
+
+func (m *appModel) handleRefreshModelPicker(query string) (tea.Model, tea.Cmd) {
+	if !m.application.SupportsModelSwitching() {
+		return m, notification.InfoCmd("Model switching is not supported with remote runtimes")
+	}
+
+	ctx, application, origin := m.ctx(), m.application, m.activeTab.chatPage
+	tabID := m.supervisor.ActiveID()
+	return m, tea.Batch(
+		notification.InfoCmd("Refreshing models…"),
+		func() tea.Msg {
+			err := application.RefreshModelsCatalog(ctx)
+			result := messages.ModelPickerRefreshedMsg{Query: query, CatalogRefreshed: err == nil}
+			if errors.Is(err, runtime.ErrUnsupported) {
+				err = nil
+			}
+			result.Err = err
+			if err == nil {
+				result.Models = application.AvailableModels(ctx)
+			}
+			return modelPickerRefreshResult{tabID: tabID, origin: origin, application: application, result: result}
+		},
+	)
+}
+
+func (m *appModel) handleModelPickerRefreshed(msg modelPickerRefreshResult) (tea.Model, tea.Cmd) {
+	scoped := func(inner tea.Msg) tea.Cmd {
+		return core.CmdHandler(modelPickerRefreshEffect{tabID: msg.tabID, origin: msg.origin, application: msg.application, inner: inner})
+	}
+	result := msg.result
+	if result.Err != nil {
+		return m, scoped(notification.ShowMsg{Text: fmt.Sprintf("Failed to refresh models catalog: %v", result.Err), Type: notification.TypeError})
+	}
+	if len(result.Models) == 0 {
+		return m, scoped(notification.ShowMsg{Text: "No models available for selection", Type: notification.TypeInfo})
+	}
+	modelDialog := dialog.NewModelPickerDialogWithQuery(result.Models, result.Query)
+	toast := "Model list reloaded"
+	if result.CatalogRefreshed {
+		toast = "Models refreshed"
+	}
+	return m, tea.Batch(
+		scoped(notification.ShowMsg{Text: toast, Type: notification.TypeSuccess}),
+		scoped(dialog.OpenDialogMsg{Model: modelDialog}),
+	)
+}
+
+// handleCycleThinkingLevel advances the current agent's thinking-effort level
+// (shift+tab). On success the new level is reflected in the sidebar via the
+// re-emitted agent info; only failures surface a notification.
+func (m *appModel) handleCycleThinkingLevel() (tea.Model, tea.Cmd) {
+	if !m.application.SupportsModelSwitching() {
+		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
+	}
+	if _, err := m.application.CycleAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx())); err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
+		if errors.Is(err, runtime.ErrUnsupported) {
+			return m, notification.InfoCmd("Current model does not support thinking levels")
+		}
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to change thinking level: %v", err))
+	}
+	return m, nil
+}
+
+// handleSetThinkingLevel applies the /effort command: it sets the current
+// model's reasoning-effort level to the requested value. An empty level
+// opens the effort picker dialog; unsupported levels surface the model's
+// supported list via the runtime error.
+func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
+	if !m.application.SupportsModelSwitching() {
+		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
+	}
+	if level == "" {
+		return m.openEffortPicker()
+	}
+	parsed, ok := effort.Parse(level)
+	if !ok {
+		return m, notification.ErrorCmd(fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level))
+	}
+	applied, err := m.application.SetAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx()), parsed)
+	if err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
+		if errors.Is(err, runtime.ErrUnsupported) {
+			return m, notification.InfoCmd("Current model does not support thinking levels")
+		}
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to set thinking level: %v", err))
+	}
+	return m, notification.SuccessCmd("Reasoning effort set to " + applied.String())
+}
+
+// openEffortPicker opens the effort picker dialog listing the thinking-effort
+// levels supported by the current agent's model (/effort without arguments).
+// For non-harness models, the sidebar's thinking label doubles as the support
+// signal: it is empty when the model exposes no thinking configuration.
+func (m *appModel) openEffortPicker() (tea.Model, tea.Cmd) {
+	agent := m.activeTab.sessionState.GetCurrentAgent()
+	var levels []effort.Level
+	if caps := agent.ExecutionCapabilities; caps != nil && caps.Mode == inspection.ExecutionModeHarness {
+		// A harness has no provider/model to derive levels from; the runtime
+		// resolves its CLI's effort levels locally without blocking the UI.
+		var err error
+		levels, err = m.application.ResolveCurrentAgentThinkingLevels(harness.WithNonBlockingDiscovery(m.ctx()))
+		if err != nil {
+			if errors.Is(err, harness.ErrDiscoveryPending) {
+				return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+			}
+			if errors.Is(err, runtime.ErrUnsupported) {
+				return m, notification.InfoCmd("Current model does not support thinking levels")
+			}
+			return m, notification.ErrorCmd(fmt.Sprintf("Failed to load thinking levels: %v", err))
+		}
+	} else {
+		if agent.Thinking == "" {
+			return m, notification.InfoCmd("Current model does not support thinking levels")
+		}
+		levels = modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
+	}
+	if len(levels) == 0 {
+		return m, notification.InfoCmd("Current model does not support thinking levels")
+	}
+	// "off" maps onto none; adaptive/token labels leave no level marked current.
+	current, ok := effort.Parse(agent.Thinking)
+	if !ok && agent.Thinking == "off" {
+		current = effort.None
+	}
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewEffortPickerDialog(levels, current),
+	})
+}
+
+func (m *appModel) handleChangeModel(modelRef string) (tea.Model, tea.Cmd) {
+	if err := m.application.SetCurrentAgentModel(m.ctx(), modelRef); err != nil {
+		return m, notification.ErrorCmd(fmt.Sprintf("Failed to change model: %v", err))
+	}
+	if modelRef == "" {
+		return m, notification.SuccessCmd("Model reset to default")
+	}
+	return m, notification.SuccessCmd("Model changed to " + modelRef)
+}
+
+// --- URL, commands, attachments, elicitation & shell ---
+
+func (m *appModel) handleOpenURL(url string) (tea.Model, tea.Cmd) {
+	if err := browser.Open(m.ctx(), url); err != nil {
+		slog.Warn("Failed to open URL", "url", url, "error", err)
+		return m, notification.ErrorCmd("Failed to open URL in browser")
+	}
+	return m, nil
+}
+
+func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
+	ctx := m.ctx()
+
+	// Inspect the command before resolving so we can detect /commands that
+	// switch to a sub-agent. For those, we switch first and only then send
+	// the resolved message — otherwise the message would be processed by
+	// the previous agent.
+	cmd, _, ok := m.application.LookupCommand(ctx, command)
+
+	// URL commands open the configured URL in the browser instead of sending
+	// a prompt to the agent.
+	if ok && cmd.URL != "" {
+		return m, core.CmdHandler(messages.OpenURLMsg{URL: m.expandURLPlaceholders(cmd.URL)})
+	}
+
+	resolved := m.application.ResolveCommand(ctx, command)
+
+	var cmds []tea.Cmd
+	switchSucceeded := true
+	if ok && cmd.Agent != "" && cmd.Agent != m.activeTab.sessionState.CurrentAgentName() {
+		// Attempt to switch agents. If the switch fails, handleSwitchAgent
+		// returns an error notification command. We check if the agent actually
+		// changed to determine success, rather than relying on the command type.
+		prevAgent := m.activeTab.sessionState.CurrentAgentName()
+		switched, switchCmd := m.handleSwitchAgent(cmd.Agent)
+		var ok bool
+		if m, ok = switched.(*appModel); !ok {
+			// This should never happen, but if it does, log and continue with the original model
+			slog.WarnContext(ctx, "handleSwitchAgent returned unexpected type", "type", fmt.Sprintf("%T", switched))
+			switchSucceeded = false
+		} else {
+			// Check if the agent actually changed to determine if the switch succeeded.
+			// If it failed, we must not send the message to the wrong agent.
+			switchSucceeded = m.activeTab.sessionState.CurrentAgentName() != prevAgent
+		}
+		if switchCmd != nil {
+			cmds = append(cmds, switchCmd)
+		}
+	}
+
+	if resolved != "" && switchSucceeded {
+		// A deferred bypass could cancel a newer turn started by the next key.
+		_, send := m.Update(messages.SendMsg{Content: resolved, BypassQueue: true})
+		cmds = append(cmds, send)
+	}
+
+	return m, tea.Batch(cmds...)
+}
+
+// expandURLPlaceholders substitutes runtime placeholders in a command URL.
+// Currently only {{session_id}} is supported. The token is intentionally
+// distinct from the ${...} syntax used for config-time JS expansion, since
+// the session ID is only known at dispatch time.
+func (m *appModel) expandURLPlaceholders(url string) string {
+	var sessionID string
+	if m.application != nil {
+		if sess := m.application.Session(); sess != nil {
+			sessionID = sess.ID
+		}
+	}
+	return expandSessionPlaceholder(url, sessionID)
+}
+
+// expandSessionPlaceholder replaces the {{session_id}} token with sessionID,
+// URL-query-escaped so it can't break the URL or inject extra parameters.
+func expandSessionPlaceholder(url, sessionID string) string {
+	if !strings.Contains(url, "{{session_id}}") {
+		return url
+	}
+	return strings.ReplaceAll(url, "{{session_id}}", neturl.QueryEscape(sessionID))
+}
+
+func (m *appModel) handleAttachFile(filePath string) (tea.Model, tea.Cmd) {
+	if filePath != "" {
+		if err := m.activeTab.editor.AttachFile(filePath); err != nil {
+			slog.Warn("failed to attach file", "path", filePath, "error", err)
+			// Attachment failed — open the file picker with an error notification
+			return m, tea.Batch(
+				notification.ErrorCmd("Failed to attach "+filePath),
+				core.CmdHandler(dialog.OpenDialogMsg{
+					Model: dialog.NewFilePickerDialog(filePath),
+				}),
+			)
+		}
+		return m, tea.Batch(notification.SuccessCmd("File attached: "+filePath), m.syncComposerHeight())
+	}
+
+	// No path provided — open the file picker dialog
+	return m, core.CmdHandler(dialog.OpenDialogMsg{
+		Model: dialog.NewFilePickerDialog(filePath),
+	})
+}
+
+func (m *appModel) handleElicitationResponse(action tools.ElicitationAction, content map[string]any, elicitationID string) (tea.Model, tea.Cmd) {
+	if err := m.application.ResumeElicitation(m.ctx(), action, content, elicitationID); err != nil {
+		slog.Error("Failed to resume elicitation", "action", action, "error", err)
+		return m, notification.ErrorCmd("Failed to complete server request: " + err.Error())
+	}
+	return m, nil
+}
+
+func (m *appModel) startShell() (tea.Model, tea.Cmd) {
+	cmd := shellpath.InteractiveShellCmd("Type 'exit' to return to " + m.appName)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	// Run the shell in the active session's working directory so it matches
+	// where the tools operate (e.g. the worktree created by --worktree),
+	// rather than inheriting the process CWD.
+	if runner := m.supervisor.GetRunner(m.supervisor.ActiveID()); runner != nil && runner.WorkingDir != "" {
+		cmd.Dir = runner.WorkingDir
+	}
+	return m, execTerminalProcess(cmd, nil)
+}

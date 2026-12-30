@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,20 +12,6 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 )
-
-// slowChoiceObserver stands in for the #4136 repro's synchronous per-delta
-// SQLite write: it sleeps on every AgentChoiceEvent, so the drain goroutine
-// falls behind a model that streams deltas quickly and the runtime's event
-// buffer is full by the time finalizeEventChannel emits StreamStopped.
-type slowChoiceObserver struct{ delay time.Duration }
-
-func (slowChoiceObserver) OnRunStart(context.Context, *session.Session) {}
-
-func (o slowChoiceObserver) OnEvent(_ context.Context, _ *session.Session, event Event) {
-	if _, ok := event.(*AgentChoiceEvent); ok {
-		time.Sleep(o.delay) //nolint:forbidigo // Fake-time delay preserves consumer backpressure.
-	}
-}
 
 // TestRunStream_StreamStoppedDeliveredUnderSlowConsumer is the deterministic
 // regression test for #4136: a runtime whose event consumer can't keep up
@@ -52,21 +37,35 @@ func TestRunStream_StreamStoppedDeliveredUnderSlowConsumer(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm,
 			WithSessionCompaction(false),
 			WithModelStore(mockModelStore{}),
-			WithEventObserver(slowChoiceObserver{delay: time.Millisecond}),
 		)
 		require.NoError(t, err)
 
 		sess := session.New(session.WithUserMessage("hi"))
 		sess.Title = "Unit Test"
 
+		// Mimics the #4136 repro's slow per-delta write: the consumer falls
+		// behind, so the event buffer is full when StreamStopped is emitted.
 		var events []Event
 		for ev := range rt.RunStream(t.Context(), sess) {
+			if _, ok := ev.(*AgentChoiceEvent); ok {
+				time.Sleep(time.Millisecond) //nolint:forbidigo // Fake-time delay preserves consumer backpressure.
+			}
 			events = append(events, ev)
 		}
 
 		var stoppedCount, stoppedIdx int
+		var streamID string
 		for i, ev := range events {
-			if _, ok := ev.(*StreamStoppedEvent); ok {
+			switch event := ev.(type) {
+			case *StreamStartedEvent:
+				require.NotEmpty(t, event.StreamID)
+				streamID = event.StreamID
+			case *AgentChoiceEvent:
+				require.Equal(t, streamID, event.StreamID)
+			case *MessageAddedEvent:
+				require.Equal(t, streamID, event.StreamID)
+			case *StreamStoppedEvent:
+				require.Equal(t, streamID, event.StreamID)
 				stoppedCount++
 				stoppedIdx = i
 			}
@@ -95,7 +94,7 @@ func TestLocalRuntime_FinalizeEventChannelDeliversStreamStoppedToSlowButAliveCon
 
 		done := make(chan struct{})
 		go func() {
-			rt.finalizeEventChannel(t.Context(), sess, turnEndReasonNormal, "", parent, events)
+			rt.finalizeEventChannel(t.Context(), sess, "test-stream", turnEndReasonNormal, "", parent, events, nil)
 			close(done)
 		}()
 

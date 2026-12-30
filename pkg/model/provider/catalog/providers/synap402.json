@@ -1,0 +1,13 @@
+{
+  "name": "synap402",
+  "display_name": "Synap402",
+  "api_type": "openai",
+  "api_flavor": "openai-compatible",
+  "base_url": "https://synap402.com/v1",
+  "token_env_vars": [
+    "SYNAP_API_KEY"
+  ],
+  "default_model": "qwen3-coder-30b",
+  "models_dev_absent": true,
+  "priority": 470
+}

@@ -16,6 +16,9 @@ const (
 	// CapabilityRecall indicates [Runtime.Recall] can inject messages into
 	// a running agent loop.
 	CapabilityRecall Capability = "recall"
+	// CapabilityTodoLists indicates the runtime keeps the todo toolset's lists
+	// with the conversation.
+	CapabilityTodoLists Capability = "todo_lists"
 )
 
 // ConfirmedRun describes an action a tool has to perform on the user's machine
@@ -81,6 +84,12 @@ type ToolRunner interface {
 // owner identifies the calling toolset instance, not a caller-supplied namespace.
 type ScratchpadAppender interface {
 	AppendThought(ctx context.Context, owner any, thought string) ([]string, error)
+}
+
+// CallIdentity is an optional runtime facility that reports the executing
+// agent's runtime name for the current tool call.
+type CallIdentity interface {
+	AgentName() string
 }
 
 // ErrRecallNotSupported is returned by [Runtime.Recall] implementations that

@@ -19,14 +19,26 @@ func messageDisplayID(owner, logical, channel string) string {
 	return id.String()
 }
 
+// Derive opaque UUIDv8 compaction IDs for legacy rows without exposing session or storage identifiers.
+func compactionDisplayID(owner, logical string) string {
+	key, _ := json.Marshal([]string{"docker-agent/acp-compaction/v1", owner, logical})
+	hash := sha256.Sum256(key)
+	var id uuid.UUID
+	copy(id[:], hash[:16])
+	id[6] = id[6]&0x0f | 0x80
+	id[8] = id[8]&0x3f | 0x80
+	return id.String()
+}
+
 func withMessageID(update acp.SessionUpdate, id string) acp.SessionUpdate {
+	msgID := acp.MessageId(id)
 	switch {
 	case update.UserMessageChunk != nil:
-		update.UserMessageChunk.MessageId = &id
+		update.UserMessageChunk.MessageId = &msgID
 	case update.AgentMessageChunk != nil:
-		update.AgentMessageChunk.MessageId = &id
+		update.AgentMessageChunk.MessageId = &msgID
 	case update.AgentThoughtChunk != nil:
-		update.AgentThoughtChunk.MessageId = &id
+		update.AgentThoughtChunk.MessageId = &msgID
 	}
 	return update
 }

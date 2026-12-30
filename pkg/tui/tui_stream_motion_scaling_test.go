@@ -57,9 +57,9 @@ func (m *streamingMotionModel) View() tea.View {
 	defer m.mu.Unlock()
 
 	m.views.Add(1)
-	wasCached := m.root.viewCacheValid
+	wasCached := m.root.view.valid
 	v := m.root.View()
-	if !wasCached && m.root.viewCacheValid {
+	if !wasCached && m.root.view.valid {
 		m.compositions.Add(1)
 	}
 	// Bubble Tea's initial view does not wait for its asynchronous startup resize.
@@ -100,6 +100,7 @@ func waitForProgramQuiescence(t *testing.T, model *streamingMotionModel, writer 
 }
 
 func TestActualProgramLongStreamMotionWorkIsViewportBounded(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	sess, _, _ := mixedHistorySession(1000)
 	root.application.Session().Messages = sess.Messages

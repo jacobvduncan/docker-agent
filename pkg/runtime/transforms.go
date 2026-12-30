@@ -29,7 +29,7 @@ import (
 // and [BuiltinStripUnsupportedModalities] out of the box.
 //
 // Transforms run AFTER the standard before_llm_call gate (see
-// [LocalRuntime.executeBeforeLLMCallHooks]) — a hook that wants to
+// [hookRunner.beforeLLMCall]) — a hook that wants to
 // abort the call should target the gate, not a transform.
 //
 // Returning a non-nil error logs a warning and falls through to the
@@ -74,6 +74,29 @@ func (r *LocalRuntime) prepareMessagesForModel(
 	model provider.Provider,
 	msgs []chat.Message,
 ) []chat.Message {
+	return r.prepareMessages(ctx, sess, a, model, false, msgs)
+}
+
+// prepareMessagesForCompaction is prepareMessagesForModel for the prompt of a
+// provider-native compaction: transforms see [hooks.Input.Compaction].
+func (r *LocalRuntime) prepareMessagesForCompaction(
+	ctx context.Context,
+	sess *session.Session,
+	a *agent.Agent,
+	model provider.Provider,
+	msgs []chat.Message,
+) []chat.Message {
+	return r.prepareMessages(ctx, sess, a, model, true, msgs)
+}
+
+func (r *LocalRuntime) prepareMessages(
+	ctx context.Context,
+	sess *session.Session,
+	a *agent.Agent,
+	model provider.Provider,
+	compaction bool,
+	msgs []chat.Message,
+) []chat.Message {
 	modelID := model.ID()
 	catalogModel, err := r.modelsStore.GetModel(ctx, modelID)
 	if err != nil {
@@ -88,7 +111,7 @@ func (r *LocalRuntime) prepareMessagesForModel(
 			caps = providerFallbackCaps(ctx, cfg.ModelConfig, modelID)
 		}
 	}
-	return r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID.String(), &caps, msgs)
+	return r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID.String(), &caps, compaction, msgs)
 }
 
 func providerFallbackCaps(ctx context.Context, cfg latest.ModelConfig, id modelsdev.ID) modelinfo.ModelCapabilities {
@@ -115,7 +138,7 @@ func providerOptBool(opts map[string]any, key string) bool {
 
 // applyBeforeLLMCallTransforms runs every registered
 // [MessageTransform] in chain order, just before the model call and
-// AFTER [LocalRuntime.executeBeforeLLMCallHooks] has approved it.
+// AFTER [hookRunner.beforeLLMCall] has approved it.
 // Errors from individual transforms are logged at warn level and the
 // chain continues with the previous slice — a transform failure must
 // never break the run loop.
@@ -133,12 +156,16 @@ func providerOptBool(opts map[string]any, key string) bool {
 // [hooks.Input.ModelCapabilities]. nil means the caller has no
 // capability information (e.g. the coding-harness path) and
 // capability-gated transforms must not act.
+//
+// compaction marks the prompt of a provider-native compaction; transforms
+// read it via [hooks.Input.Compaction].
 func (r *LocalRuntime) applyBeforeLLMCallTransforms(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
 	modelID string,
 	caps *modelinfo.ModelCapabilities,
+	compaction bool,
 	msgs []chat.Message,
 ) []chat.Message {
 	if len(r.transforms) == 0 {
@@ -149,6 +176,7 @@ func (r *LocalRuntime) applyBeforeLLMCallTransforms(
 		AgentName:         a.Name(),
 		ModelID:           modelID,
 		ModelCapabilities: caps,
+		Compaction:        compaction,
 		HookEventName:     hooks.EventBeforeLLMCall,
 		Cwd:               r.workingDir,
 	}

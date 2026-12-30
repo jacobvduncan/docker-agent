@@ -36,7 +36,7 @@ func cloneAuxiliaryUsage(record *AuxiliaryUsage) *AuxiliaryUsage {
 }
 
 // AddAuxiliaryUsage appends an immutable record once, even when the runtime
-// and persistence observer share this session.
+// and an in-memory store share this session.
 func (s *Session) AddAuxiliaryUsage(record *AuxiliaryUsage) {
 	if record == nil {
 		return
@@ -49,7 +49,7 @@ func (s *Session) AddAuxiliaryUsage(record *AuxiliaryUsage) {
 		}
 	}
 	s.Messages = append(s.Messages, Item{AuxiliaryUsage: cloneAuxiliaryUsage(record)})
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.totalCostLocked() + s.inheritedCostOffset
 }
 
 // AuxiliaryUsageStore is implemented by session stores that support

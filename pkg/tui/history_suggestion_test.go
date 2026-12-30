@@ -30,7 +30,7 @@ func TestHistorySuggestionKeepsStatusBarVisible(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, _, _ := frozenClockRoot(t, width, height)
-			require.Equal(t, composerMinRows, root.composer.rows, "an empty draft starts at the composer floor")
+			require.Equal(t, composerMinRows, root.layout.composer.rows, "an empty draft starts at the composer floor")
 			require.NoError(t, root.history.Add(tc.prompt))
 			baseline := strings.Split(ansi.Strip(root.View().Content), "\n")
 			require.Len(t, baseline, height)
@@ -67,4 +67,13 @@ func TestHistorySuggestionKeepsStatusBarVisible(t *testing.T) {
 			assert.Len(t, strings.Split(root.View().Content, "\n"), height)
 		})
 	}
+}
+
+func TestHarnessRootIsolatesCommandHistory(t *testing.T) {
+	first, _, _ := frozenClockRoot(t, 48, 24)
+	require.NoError(t, first.history.Add("isolated-harness-entry"))
+
+	second, _, _ := frozenClockRoot(t, 48, 24)
+	assert.Empty(t, second.history.LatestMatch("isolated-harness-"))
+	assert.Equal(t, 0, second.history.Len())
 }

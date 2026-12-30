@@ -70,10 +70,12 @@ is a quick reference.
 ## Build and Development
 
 - `task build` — Build the application binary (outputs to `./bin/docker-agent`)
-- `task test` — Run Go tests (clears API keys to ensure deterministic tests)
+- `task build-debug` — Build the application binary with DWARF debug symbols
+- `task quick` — Run lint and tests on changed Go packages only (fast local loop)
+- `task test` — Run Go tests (clears API keys and proxies for determinism)
 - `task lint` — Run golangci-lint (uses `.golangci.yml` configuration)
 - `task format` — Format code using golangci-lint fmt
-- `task dev` — Run lint, test, and build in parallel
+- `task dev` — Run lint, test, and build sequentially
 - `task generate-ts` — Regenerate `sdk/typescript` after changing types the API
   serves (`pkg/api`, sessions, config, runtime events) or builtin tools;
   `task check-ts` is the CI check
@@ -150,11 +152,14 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   `.github/workflows/ci.yml` — the ruleset does not change. Docs-only PRs
   (only `docs/**` changed) skip the Go jobs, and so does a `main` push whose
   SHA already passed a merge-queue run; `gate` treats skipped as passed
+- The `commits` job blocks PRs containing a commit without a verified signature or
+  a DCO sign-off; merge commits and bots need no sign-off. The rules live in
+  `scripts/ci-check-commits.sh`
 - `report-main-failures` runs after the test jobs on failed pushes to the
   canonical repository's `main` branch. It files deduplicated Bug issues using
-  the required `flaky-test` label, assigns them to `dgageot`, and throttles
-  repeat run-link comments to once per 24 hours. The job is diagnostic and
-  intentionally excluded from `gate.needs`
+  the required `flaky-test` label and throttles repeat run-link comments to
+  once per 24 hours. The job is diagnostic and intentionally excluded from
+  `gate.needs`
 - Every job sets `timeout-minutes`; every checkout sets
   `persist-credentials: false`. zizmor (`.github/zizmor.yml`) and Dependabot
   (`.github/dependabot.yml`, GitHub Actions only) keep both honest
@@ -170,3 +175,10 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   cache), `setup-hugo`, `setup-buildx` (Hub OIDC login and builder). Pin tool
   versions there, not in workflows
 - `scripts/workflow-lint.sh` enforces the above and runs in the `lint` job
+- The `image` job pushes to the internal `:ci-staging` tag before `gate` finishes.
+  `publish` then moves `:edge` (`main`) or the version tag and `:latest` (`v*`
+  tags) to the digests of the same run, never to what `:ci-staging` points at.
+  See `scripts/ci-image-mode.sh` and `scripts/ci-publish-images.sh`
+- A job that needs `gate` must use `!cancelled()` with explicit
+  `needs.<job>.result` checks: the implicit `success()` is false when the tests
+  are skipped

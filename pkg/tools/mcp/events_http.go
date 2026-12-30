@@ -1,8 +1,8 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -41,6 +41,55 @@ func encodeMCPHeaderName(s string) string {
 	return mcpBase64Prefix + base64.StdEncoding.EncodeToString([]byte(s)) + mcpBase64Suffix
 }
 
+type eventParamHeaderRules struct {
+	managed []string
+	values  []eventParamHeader
+}
+
+type eventParamHeaderRulesKey struct{}
+
+func withEventParamHeaderRules(ctx context.Context, rules *eventParamHeaderRules) context.Context {
+	return context.WithValue(ctx, eventParamHeaderRulesKey{}, rules)
+}
+
+func eventParamHeaderRulesFromContext(ctx context.Context) *eventParamHeaderRules {
+	rules, _ := ctx.Value(eventParamHeaderRulesKey{}).(*eventParamHeaderRules)
+	return rules
+}
+
+func (r *eventParamHeaderRules) apply(h http.Header) {
+	if r == nil {
+		return
+	}
+	for _, name := range r.managed {
+		h.Del(name)
+	}
+	for _, kv := range r.values {
+		h.Set(mcpParamHeaderPrefix+kv.name, kv.value)
+	}
+}
+
+func applyEventParamHeaderRules(ctx context.Context, h http.Header) {
+	eventParamHeaderRulesFromContext(ctx).apply(h)
+}
+
+// eventHeaderEnforcerTransport sits beneath configured-header transports so
+// derived Mcp-Param-* values and omissions remain authoritative over manual
+// headers while leaving unrelated custom and auth headers untouched.
+type eventHeaderEnforcerTransport struct {
+	base http.RoundTripper
+}
+
+func (t *eventHeaderEnforcerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rules := eventParamHeaderRulesFromContext(req.Context())
+	if rules == nil {
+		return t.base.RoundTrip(req)
+	}
+	clone := req.Clone(req.Context())
+	rules.apply(clone.Header)
+	return t.base.RoundTrip(clone)
+}
+
 // Intercept events/stream POSTs and SSE GET streams, preserving the SDK's
 // concrete connection and leaving authentication, redirects, and origin policy
 // to the inner client.
@@ -52,7 +101,7 @@ type eventHTTPTransport struct {
 func (t *eventHTTPTransport) wrapEventStream(resp *http.Response) *http.Response {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode == http.StatusOK && mediaType == "text/event-stream" {
-		resp.Body = &eventHTTPBody{ReadCloser: resp.Body, reader: bufio.NewReader(resp.Body), events: t.events}
+		resp.Body = newSSEBody(resp.Body, "event", t.events.inspectSSE)
 	}
 	return resp
 }
@@ -98,17 +147,25 @@ func (t *eventHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil {
 		return nil, err
 	}
-	msg, eventName, err := t.events.prepareRequest(msg)
+	prepared, err := t.events.prepareRequest(msg)
 	if err != nil {
 		return nil, err
 	}
-	data, err = jsonrpc.EncodeMessage(msg)
+	data, err = jsonrpc.EncodeMessage(prepared.msg)
 	if err != nil {
 		return nil, err
 	}
 	clone := req.Clone(req.Context())
-	if eventName != "" {
-		clone.Header.Set(mcpNameHeader, encodeMCPHeaderName(eventName))
+	if prepared.eventName != "" {
+		clone.Header.Set(mcpNameHeader, encodeMCPHeaderName(prepared.eventName))
+	}
+	if len(prepared.managedHeaders) > 0 || len(prepared.paramHeaders) > 0 {
+		rules := &eventParamHeaderRules{
+			managed: prepared.managedHeaders,
+			values:  prepared.paramHeaders,
+		}
+		rules.apply(clone.Header)
+		clone = clone.WithContext(withEventParamHeaderRules(clone.Context(), rules))
 	}
 	clone.Body = io.NopCloser(bytes.NewReader(data))
 	clone.ContentLength = int64(len(data))
@@ -120,114 +177,13 @@ func (t *eventHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return t.wrapEventStream(resp), nil
 }
 
-// Filtering is pull-driven, so Close directly closes the network body and no
-// pipe writer or background reader can outlive an aborted HTTP request.
-type eventHTTPBody struct {
-	io.ReadCloser
-
-	reader        *bufio.Reader
-	events        *eventClient
-	pending       []byte
-	skipLF        bool
-	seenFirstLine bool
-}
-
-const maxSSEFrameBytes = gomcp.DefaultMaxEventSize
-
-// readSSELine reads one SSE line terminated by \n or \r without peeking past
-// \r (which would block on a live CR-only stream). A trailing \n belonging to
-// a CRLF pair is skipped via skipLF on the next read.
-func (b *eventHTTPBody) readSSELine(remaining int) (text string, err error) {
-	var line []byte
-	for {
-		ch, readErr := b.reader.ReadByte()
-		if readErr != nil {
-			return string(line), readErr
-		}
-		if b.skipLF {
-			b.skipLF = false
-			if ch == '\n' {
-				continue
-			}
-		}
-		if ch == '\n' {
-			return string(line), nil
-		}
-		if ch == '\r' {
-			if b.reader.Buffered() > 0 {
-				if next, peekErr := b.reader.Peek(1); peekErr == nil && len(next) == 1 && next[0] == '\n' {
-					_, _ = b.reader.ReadByte()
-					return string(line), nil
-				}
-			}
-			b.skipLF = true
-			return string(line), nil
-		}
-		line = append(line, ch)
-		if len(line)+1 > remaining {
-			return "", errors.New("MCP event SSE frame exceeds maximum size")
-		}
+func (c *eventClient) inspectSSE(msg jsonrpc.Message) (jsonrpc.Message, bool, error) {
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok || req.IsCall() || !isEventNotification(req.Method) {
+		return msg, false, nil
 	}
-}
-
-func (b *eventHTTPBody) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	for len(b.pending) == 0 {
-		var frame bytes.Buffer
-		var metaLines bytes.Buffer
-		var data []string
-		eventName := ""
-		for {
-			text, err := b.readSSELine(maxSSEFrameBytes - frame.Len())
-			if !b.seenFirstLine {
-				b.seenFirstLine = true
-				text = strings.TrimPrefix(text, "\uFEFF")
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) && (text != "" || frame.Len() > 0) {
-					frame.WriteString(text)
-					b.pending = frame.Bytes()
-					break
-				}
-				return 0, err
-			}
-			// Normalize all completed lines to LF so the SDK's LF-oriented SSE
-			// scanner handles CR-only streams and fragmented CRLF separators.
-			frame.WriteString(text)
-			frame.WriteByte('\n')
-			if text == "" {
-				payload := strings.Join(data, "\n")
-				msg, decodeErr := jsonrpc.DecodeMessage([]byte(payload))
-				req, ok := msg.(*jsonrpc.Request)
-				if decodeErr == nil && ok && !req.IsCall() && (eventName == "" || eventName == "message") && isEventNotification(req.Method) {
-					b.events.receive(req)
-					if metaLines.Len() > 0 {
-						metaLines.WriteByte('\n')
-						b.pending = metaLines.Bytes()
-					}
-				} else {
-					b.pending = frame.Bytes()
-				}
-				break
-			}
-			field, value, _ := strings.Cut(text, ":")
-			value = strings.TrimPrefix(value, " ")
-			switch field {
-			case "data":
-				data = append(data, value)
-			case "event":
-				eventName = value
-			case "id", "retry":
-				metaLines.WriteString(text)
-				metaLines.WriteByte('\n')
-			}
-		}
-	}
-	n := copy(p, b.pending)
-	b.pending = b.pending[n:]
-	return n, nil
+	c.receive(req)
+	return nil, true, nil
 }
 
 func (c *sessionClient) enableHTTPEvents(client *gomcp.Client, httpClient *http.Client) error {
@@ -237,6 +193,7 @@ func (c *sessionClient) enableHTTPEvents(client *gomcp.Client, httpClient *http.
 	}
 	events.sanitizeError = c.safeError
 	events.nextID = &c.nextEventID
+	events.httpHeaders = true
 	c.mu.Lock()
 	c.events = events
 	c.mu.Unlock()

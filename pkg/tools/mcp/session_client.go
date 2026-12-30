@@ -17,6 +17,10 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+// errSessionNotInitialized indicates no active MCP ClientSession exists yet
+// (for example, before Connect completes or while a reconnect is in progress).
+var errSessionNotInitialized = errors.New("session not initialized")
+
 // sessionClient provides shared session-management logic for MCP client
 // implementations. Both stdioMCPClient and remoteMCPClient embed it to avoid
 // duplicating the session-nil guards, notification handlers, and delegating
@@ -74,6 +78,29 @@ func (c *sessionClient) setSessionWithTasks(s *gomcp.ClientSession, tasks *taskC
 	defer c.mu.Unlock()
 	c.session = s
 	c.tasks = tasks
+}
+
+// clearSession clears c.session and c.tasks only if s is still the active
+// session, so a concurrent reconnect is never clobbered.
+func (c *sessionClient) clearSession(s *gomcp.ClientSession) {
+	if s == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.session == s {
+		c.session = nil
+		c.tasks = nil
+	}
+}
+
+func (c *sessionClient) isCurrentSession(s *gomcp.ClientSession) bool {
+	if s == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session == s
 }
 
 // ServerAddress returns the connection identifier captured at construction
@@ -139,27 +166,84 @@ func (c *sessionClient) SetPromptListChangedHandler(handler func()) {
 }
 
 func (c *sessionClient) Wait() error {
-	if s := c.getSession(); s != nil {
-		return s.Wait()
+	s := c.getSession()
+	if s == nil {
+		return nil
 	}
-	return nil
+	err := s.Wait()
+	c.clearSession(s)
+	return err
 }
 
 func (c *sessionClient) Close(context.Context) error {
-	c.closeEvents()
-	c.closeSkills()
-	c.closeTasks()
-	if s := c.getSession(); s != nil {
-		return s.Close()
+	return c.closeBoundSession(c.captureBoundSession())
+}
+
+// boundSession captures the per-connection state installed by a single
+// Initialize so Wait, Detach, and Close operate on that exact connection
+// without disturbing a replacement session or its events/skills.
+type boundSession struct {
+	session *gomcp.ClientSession
+	tasks   *taskClient
+	events  *eventClient
+	skills  *skillClient
+}
+
+func (c *sessionClient) captureBoundSession() boundSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return boundSession{
+		session: c.session,
+		tasks:   c.tasks,
+		events:  c.events,
+		skills:  c.skills,
 	}
-	return nil
+}
+
+func (c *sessionClient) waitBoundSession(b boundSession) error {
+	if b.session == nil {
+		return nil
+	}
+	err := b.session.Wait()
+	c.clearSession(b.session)
+	return err
+}
+
+func (c *sessionClient) closeBoundSession(b boundSession) error {
+	c.mu.Lock()
+	if b.session != nil && c.session == b.session {
+		c.session = nil
+		c.tasks = nil
+	}
+	if b.events != nil && c.events == b.events {
+		c.events = nil
+	}
+	if b.skills != nil && c.skills == b.skills {
+		c.skills = nil
+	}
+	c.mu.Unlock()
+
+	if b.events != nil {
+		b.events.close()
+	}
+	if b.skills != nil {
+		b.skills.reset()
+	}
+	var err error
+	if b.session != nil {
+		err = b.session.Close()
+	}
+	if b.tasks != nil {
+		b.tasks.close()
+	}
+	return err
 }
 
 func (c *sessionClient) ListTools(ctx context.Context, request *gomcp.ListToolsParams) iter.Seq2[*gomcp.Tool, error] {
 	s := c.getSession()
 	if s == nil {
 		return func(yield func(*gomcp.Tool, error) bool) {
-			yield(nil, errors.New("session not initialized"))
+			yield(nil, errSessionNotInitialized)
 		}
 	}
 	// Start the span and the underlying RPC inside the closure so a
@@ -206,9 +290,16 @@ func (c *sessionClient) ListTools(ctx context.Context, request *gomcp.ListToolsP
 }
 
 func (c *sessionClient) CallTool(ctx context.Context, request *gomcp.CallToolParams) (*gomcp.CallToolResult, error) {
+	return c.callOnSession(ctx, nil, request)
+}
+
+func (c *sessionClient) callOnSession(ctx context.Context, expected *gomcp.ClientSession, request *gomcp.CallToolParams) (*gomcp.CallToolResult, error) {
 	s, tasks := c.getSessionAndTasks()
+	if expected != nil && s != expected {
+		return nil, tools.ErrMCPAppUnavailable
+	}
 	if s == nil {
-		return nil, errors.New("session not initialized")
+		return nil, errSessionNotInitialized
 	}
 	opts := otelmcp.CallOptions{
 		Method:        otelmcp.MethodToolsCall,
@@ -226,18 +317,58 @@ func (c *sessionClient) CallTool(ctx context.Context, request *gomcp.CallToolPar
 		otelmcp.InjectMeta(spanCtx, request.Meta)
 	}
 
+	var taskCall *taskCallHandle
+	if tasks != nil {
+		spanCtx, taskCall = tasks.beginCall(spanCtx)
+		defer taskCall.release()
+	}
+
 	callID := c.registerCallContext(spanCtx)
 	defer c.unregisterCallContext(callID)
 	result, err := s.CallTool(spanCtx, request)
-	if err == nil && result != nil && tasks != nil {
-		if token, ok := result.Meta[internalTaskTokenMeta].(string); ok && tasks.ownsToken(token) {
+	callState := taskCall.state()
+	if callState.rejectedTaskID != "" && tasks != nil && tasksSupported(s.InitializeResult()) {
+		tasks.cancelBestEffort(spanCtx, s, callState.rejectedTaskID)
+	}
+	if err != nil && taskCall != nil {
+		if spanCtx.Err() == nil && !errors.Is(err, context.Canceled) {
+			if callState.rejectedErr != nil {
+				err = &taskExecutionError{err: callState.rejectedErr}
+			} else if callState.taskSeen && !isTaskExecutionError(err) {
+				err = &taskExecutionError{err: err}
+			}
+		}
+	} else if err == nil && result != nil && tasks != nil {
+		if marker, ok := result.Meta[internalTaskRejectedMeta].(string); ok && tasks.ownsRejectionMarker(marker) {
+			delete(result.Meta, internalTaskRejectedMeta)
+			result = nil
+			if spanCtx.Err() != nil {
+				err = spanCtx.Err()
+			} else {
+				rejErr := callState.rejectedErr
+				if rejErr == nil {
+					if tasks.isClosed() {
+						rejErr = errTaskClientClosed
+					} else {
+						rejErr = errTaskHandoffLimitExceeded
+					}
+				}
+				err = &taskExecutionError{err: rejErr}
+			}
+		} else if token, ok := result.Meta[internalTaskTokenMeta].(string); ok && tasks.ownsToken(token) {
 			delete(result.Meta, internalTaskTokenMeta)
 			if task, found := tasks.takeCreatedTask(token); found {
 				result, err = tasks.waitForTask(spanCtx, s, task, c.invokeElicitationHandler)
+			} else if spanCtx.Err() != nil {
+				result = nil
+				err = spanCtx.Err()
 			} else {
 				result = nil
 				err = &taskExecutionError{err: errors.New("MCP task state was cleared before task execution could start")}
 			}
+		} else if callState.droppedOnDone && spanCtx.Err() != nil {
+			result = nil
+			err = spanCtx.Err()
 		}
 	}
 	if err != nil {
@@ -251,7 +382,7 @@ func (c *sessionClient) ListPrompts(ctx context.Context, request *gomcp.ListProm
 	s := c.getSession()
 	if s == nil {
 		return func(yield func(*gomcp.Prompt, error) bool) {
-			yield(nil, errors.New("session not initialized"))
+			yield(nil, errSessionNotInitialized)
 		}
 	}
 	return func(yield func(*gomcp.Prompt, error) bool) {
@@ -283,7 +414,7 @@ func (c *sessionClient) ListPrompts(ctx context.Context, request *gomcp.ListProm
 func (c *sessionClient) GetPrompt(ctx context.Context, request *gomcp.GetPromptParams) (*gomcp.GetPromptResult, error) {
 	s := c.getSession()
 	if s == nil {
-		return nil, errors.New("session not initialized")
+		return nil, errSessionNotInitialized
 	}
 	opts := otelmcp.CallOptions{
 		Method:        otelmcp.MethodPromptsGet,

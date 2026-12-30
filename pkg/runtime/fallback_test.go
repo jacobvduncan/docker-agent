@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -45,11 +47,15 @@ type countingProvider struct {
 	callCount int
 	err       error
 	stream    chat.MessageStream
+	onCall    func()
 }
 
 func (p *countingProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero(p.id) }
 func (p *countingProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
 	p.callCount++
+	if p.onCall != nil {
+		p.onCall()
+	}
 	if p.callCount <= p.failCount {
 		return nil, p.err
 	}
@@ -62,6 +68,44 @@ func (p *countingProvider) BaseConfig() base.Config {
 	return cfg
 }
 func (p *countingProvider) MaxTokens() int { return 0 }
+
+// retryAfterProvider records when each attempt starts and fails the first
+// attempt with a mid-stream structured error carrying a Retry-After hint.
+type retryAfterProvider struct {
+	id     string
+	err    error
+	stream chat.MessageStream
+	calls  []time.Time
+	mu     sync.Mutex
+}
+
+func (p *retryAfterProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero(p.id) }
+func (p *retryAfterProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, time.Now())
+	n := len(p.calls)
+	p.mu.Unlock()
+	if n == 1 {
+		return &errorStream{err: p.err}, nil
+	}
+	return p.stream, nil
+}
+
+// errorStream returns err from Recv, modeling a failure that surfaces after the
+// provider has created the stream.
+type errorStream struct{ err error }
+
+func (s *errorStream) Recv() (chat.MessageStreamResponse, error) {
+	return chat.MessageStreamResponse{}, s.err
+}
+func (*errorStream) Close() {}
+
+func (p *retryAfterProvider) BaseConfig() base.Config {
+	cfg := base.Config{}
+	cfg.RebuildProvider = func(context.Context, *latest.ModelConfig, ...options.Opt) (provider.Provider, error) { return p, nil }
+	return cfg
+}
+func (p *retryAfterProvider) MaxTokens() int { return 0 }
 
 // Verify interface compliance
 var (
@@ -503,6 +547,214 @@ func TestFallback429WithoutFallbacksExhaustsRetries(t *testing.T) {
 	})
 }
 
+func TestFallbackHonorsRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name             string
+		statusCode       int
+		retryOnRateLimit bool
+		hint             time.Duration
+		want             time.Duration
+	}{
+		{name: "below cap", statusCode: http.StatusServiceUnavailable, hint: 5 * time.Second, want: 5 * time.Second},
+		{name: "reported 330s is capped", statusCode: http.StatusServiceUnavailable, hint: 330 * time.Second, want: 60 * time.Second},
+		{name: "429 opt-in below cap", statusCode: http.StatusTooManyRequests, retryOnRateLimit: true, hint: 5 * time.Second, want: 5 * time.Second},
+		{name: "429 opt-in reported 330s is capped", statusCode: http.StatusTooManyRequests, retryOnRateLimit: true, hint: 330 * time.Second, want: 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				successStream := newStreamBuilder().
+					AddContent("Success after Retry-After").
+					AddStopWithUsage(10, 5).
+					Build()
+				primary := &retryAfterProvider{
+					id:     "primary/retry-after",
+					err:    &modelerrors.StatusError{StatusCode: tc.statusCode, RetryAfter: tc.hint, Err: errors.New("overloaded")},
+					stream: successStream,
+				}
+
+				root := agent.New("root", "test",
+					agent.WithModel(primary),
+					agent.WithFallbackRetries(1),
+				)
+				tm := team.New(team.WithAgents(root))
+				opts := []Opt{WithSessionCompaction(false), WithModelStore(mockModelStore{})}
+				if tc.retryOnRateLimit {
+					opts = append(opts, WithRetryOnRateLimit())
+				}
+				rt, err := NewLocalRuntime(t.Context(), tm, opts...)
+				require.NoError(t, err)
+
+				sess := session.New(session.WithUserMessage("test"))
+				var gotContent bool
+				for ev := range rt.RunStream(t.Context(), sess) {
+					if choice, ok := ev.(*AgentChoiceEvent); ok && choice.Content == "Success after Retry-After" {
+						gotContent = true
+					}
+				}
+				assert.True(t, gotContent, "should receive content after retrying")
+				primary.mu.Lock()
+				calls := slices.Clone(primary.calls)
+				primary.mu.Unlock()
+				require.Len(t, calls, 2, "primary should be called twice")
+				assert.Equal(t, tc.want, calls[1].Sub(calls[0]), "retry should start after the Retry-After hint (capped)")
+			})
+		})
+	}
+}
+
+func TestFallback429NoSleepWhenNotRetrying(t *testing.T) {
+	t.Parallel()
+
+	t.Run("does not sleep after final failed attempt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			primary := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err: &modelerrors.StatusError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: 10 * time.Second,
+					Err:        errors.New("429 Too Many Requests"),
+				},
+			}
+
+			root := agent.New("root", "test",
+				agent.WithModel(primary),
+				agent.WithFallbackRetries(-1), // explicitly 0 retries (1 attempt total)
+			)
+			tm := team.New(team.WithAgents(root))
+			rt, err := NewLocalRuntime(t.Context(), tm,
+				WithSessionCompaction(false),
+				WithModelStore(mockModelStore{}),
+				WithRetryOnRateLimit(),
+			)
+			require.NoError(t, err)
+
+			start := time.Now()
+			sess := session.New(session.WithUserMessage("test"))
+			var gotError bool
+			for ev := range rt.RunStream(t.Context(), sess) {
+				if _, ok := ev.(*ErrorEvent); ok {
+					gotError = true
+				}
+			}
+			assert.True(t, gotError)
+			assert.Equal(t, 1, primary.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep after the final failed attempt")
+		})
+	})
+
+	t.Run("does not sleep when budget rejects next attempt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			primary := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err: &modelerrors.StatusError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: 10 * time.Second,
+					Err:        errors.New("429 Too Many Requests"),
+				},
+			}
+			a := agent.New("root", "test",
+				agent.WithModel(primary),
+				agent.WithFallbackRetries(1),
+			)
+			executor := newFallbackExecutor()
+			executor.cooldowns = newCooldownManager(time.Now)
+			executor.retryOnRateLimit = true
+
+			admissionErr := errors.New("budget exceeded")
+			admissionChecks := 0
+			start := time.Now()
+			_, _, err := executor.execute(
+				t.Context(), a, primary, nil, nil, session.New(),
+				&collectSink{}, nil, "", nil,
+				&attemptBudget{admit: func() error {
+					admissionChecks++
+					return admissionErr
+				}},
+			)
+
+			require.ErrorIs(t, err, admissionErr)
+			assert.Equal(t, 1, primary.callCount)
+			assert.Equal(t, 1, admissionChecks)
+			assert.Zero(t, time.Since(start), "must not sleep when pre-retry budget admission rejects")
+		})
+	})
+
+	t.Run("preserves cancellation on final 429 without sleeping", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			rateLimitErr := &modelerrors.StatusError{
+				StatusCode: http.StatusTooManyRequests,
+				RetryAfter: 10 * time.Second,
+				Err:        errors.New("429 Too Many Requests"),
+			}
+
+			// Direct executor check: final 429 after context cancellation returns context.Canceled immediately.
+			execCtx, execCancel := context.WithCancel(t.Context())
+			execProvider := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err:       rateLimitErr,
+				onCall:    execCancel,
+			}
+			a := agent.New("root", "test",
+				agent.WithModel(execProvider),
+				agent.WithFallbackRetries(-1),
+			)
+			executor := newFallbackExecutor()
+			executor.cooldowns = newCooldownManager(time.Now)
+			executor.retryOnRateLimit = true
+
+			start := time.Now()
+			_, _, err := executor.execute(
+				execCtx, a, execProvider, nil, nil, session.New(),
+				&collectSink{}, nil, "", nil, nil,
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, 1, execProvider.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep when context is canceled")
+
+			// End-to-end RunStream check: handleStreamError stops quietly without emitting ErrorEvent.
+			runCtx, runCancel := context.WithCancel(t.Context())
+			runProvider := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err:       rateLimitErr,
+				onCall:    runCancel,
+			}
+			root := agent.New("root", "test",
+				agent.WithModel(runProvider),
+				agent.WithFallbackRetries(-1),
+			)
+			tm := team.New(team.WithAgents(root))
+			rt, err := NewLocalRuntime(t.Context(), tm,
+				WithSessionCompaction(false),
+				WithModelStore(mockModelStore{}),
+				WithRetryOnRateLimit(),
+			)
+			require.NoError(t, err)
+
+			start = time.Now()
+			sess := session.New(session.WithUserMessage("test"))
+			var gotError bool
+			for ev := range rt.RunStream(runCtx, sess) {
+				if _, ok := ev.(*ErrorEvent); ok {
+					gotError = true
+				}
+			}
+			assert.False(t, gotError, "canceled run must stop quietly without emitting ErrorEvent")
+			assert.Equal(t, 1, runProvider.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep when context is canceled")
+		})
+	})
+}
+
 func TestFallback500RetryableWithBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -682,7 +934,7 @@ func TestFallbackExecutor_IdleWithoutAdmissionUsesOrdinaryClassification(t *test
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
 	)
 
 	require.Error(t, err)
@@ -724,8 +976,8 @@ func TestFallbackExecutor_IdleRetryIsAdditionalImmediateRequest(t *testing.T) {
 	sink := &collectSink{}
 	allowance := &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}
 	result, used, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, allowance,
-		func() error { return nil },
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
+		&attemptBudget{admit: func() error { return nil }},
 	)
 
 	require.NoError(t, err)
@@ -759,8 +1011,8 @@ func TestFallbackExecutor_DeniedIdleRetryPreservesAllowanceAndEmitsNothing(t *te
 	admissionErr := errors.New("not admitted")
 
 	_, _, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, allowance,
-		func() error { return admissionErr },
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
+		&attemptBudget{admit: func() error { return admissionErr }},
 	)
 
 	require.ErrorIs(t, err, admissionErr)
@@ -792,11 +1044,11 @@ func TestFallbackExecutor_CancellationBeforeIdleRetryAdmission(t *testing.T) {
 
 	_, _, err := executor.execute(
 		ctx, a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
-		func() error {
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			return nil
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -816,12 +1068,12 @@ func TestFallbackExecutor_CancellationAfterIdleRetryAdmission(t *testing.T) {
 	admissionChecks := 0
 
 	_, _, err := executor.execute(
-		ctx, a, modelProvider, nil, nil, session.New(), sink, allowance,
-		func() error {
+		ctx, a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			cancel()
 			return nil
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -843,11 +1095,11 @@ func TestFallbackExecutor_IdleRetryStopsForBudget(t *testing.T) {
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
-		func() error {
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			return admissionErr
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, admissionErr)

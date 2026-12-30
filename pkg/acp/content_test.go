@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/internal/portcullistest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -118,7 +119,7 @@ func TestPromptInvalidResourcesUseSafePlaceholder(t *testing.T) {
 		assert.Less(t, len(msg.Message.Content), 200)
 		assert.Empty(t, msg.Message.MultiContent)
 	}
-	_, err := decodePromptData(strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+1))
+	_, err := promptattach.DecodeBase64(strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+1))
 	require.Error(t, err)
 }
 
@@ -130,7 +131,7 @@ func TestPromptImageBoundsAndResize(t *testing.T) {
 	binary.BigEndian.PutUint32(data[16:20], 100_000)
 	binary.BigEndian.PutUint32(data[20:24], 100_000)
 	binary.BigEndian.PutUint32(data[29:33], crc32.ChecksumIEEE(data[12:29]))
-	_, _, err = promptDocument("image", "image/png", chat.DocumentSource{InlineData: data})
+	_, _, err = promptattach.Document("image", "image/png", chat.DocumentSource{InlineData: data})
 	require.ErrorContains(t, err, "dimensions too large")
 	a := &Agent{}
 	msg := a.buildUserMessage(t.Context(), "unused", []acpsdk.ContentBlock{acpsdk.ImageBlock(testPNGBase64(t, 2100), "image/png")})
@@ -182,7 +183,7 @@ func TestResourceLinkReadsExactClientPathAndPreservesText(t *testing.T) {
 	uri := fileURI(filepath.Join(fs.workingDir, "a%20b.json"))
 	link := acpsdk.ResourceLinkBlock("a%20b.json", uri)
 	link.ResourceLink.MimeType = new("application/json")
-	link.ResourceLink.Size = new(99999)
+	link.ResourceLink.Size = new(int64(99999))
 	msg := fs.agent.buildUserMessage(ctx, "policy-session", []acpsdk.ContentBlock{link})
 	require.Len(t, msg.Message.MultiContent, 1)
 	doc := msg.Message.MultiContent[0].Document
@@ -335,7 +336,7 @@ func TestPromptMediaMIMETextSurvivesRuntimeFiltering(t *testing.T) {
 
 func TestPromptParameterizedBinaryMIME(t *testing.T) {
 	t.Parallel()
-	doc, _, err := promptDocument("file.pdf", "Application/PDF; version=1.7", chat.DocumentSource{InlineData: []byte("%PDF-1.7")})
+	doc, _, err := promptattach.Document("file.pdf", "Application/PDF; version=1.7", chat.DocumentSource{InlineData: []byte("%PDF-1.7")})
 	require.NoError(t, err)
 	assert.Equal(t, "application/pdf", doc.MimeType)
 }
@@ -360,6 +361,8 @@ func TestToolCompletionDoesNotBypassTextTransformsWithAttachments(t *testing.T) 
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "private")
 	assert.NotContains(t, string(encoded), "raw secret")
-	require.Len(t, update.ToolCallUpdate.Content, 1)
-	assert.Equal(t, "redacted", update.ToolCallUpdate.Content[0].Content.Content.Text.Text)
+	content, ok := update.ToolCallUpdate.Content.Value()
+	require.True(t, ok)
+	require.Len(t, content, 1)
+	assert.Equal(t, "redacted", content[0].Content.Content.Text.Text)
 }

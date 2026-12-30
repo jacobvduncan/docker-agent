@@ -144,7 +144,7 @@ func TestRoutedPricing(t *testing.T) {
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), rtOpts...)
 			require.NoError(t, err)
 			var captured *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-routing", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-routing", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 				snapshot := *in
 				captured = &snapshot
 				return nil, nil
@@ -330,7 +330,7 @@ func TestRoutedIdleRetryServingModel(t *testing.T) {
 				executor.cooldowns = newCooldownManager(time.Now)
 				sink := &collectSink{}
 				result, used, err := executor.execute(t.Context(), a, model, nil, nil, session.New(), sink,
-					allowance, func() error { return nil })
+					nil, "", allowance, &attemptBudget{admit: func() error { return nil }})
 				require.NoError(t, err)
 				assert.Equal(t, model, used)
 				if tc.plain {

@@ -296,7 +296,7 @@ func TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing(t *testing.T) {
 		require.True(t, rt.stopCall.Load(),
 			"RunSkillFork goroutine should finish even without an explicit stop event")
 
-		collected := collectUntilQuiet(t, a.events)
+		collected := collectUntilQuiet(t, a.events.events)
 		stops := streamStoppedEvents(collected)
 		require.Len(t, stops, 1, "exactly one StreamStoppedEvent must be synthesized")
 		assert.Equal(t, "normal", stops[0].Reason)
@@ -332,7 +332,7 @@ func TestApp_RunSkillFork_DoesNotDuplicateRealStreamStopped(t *testing.T) {
 		require.True(t, rt.stopCall.Load(),
 			"RunSkillFork goroutine should finish")
 
-		collected := collectUntilQuiet(t, a.events)
+		collected := collectUntilQuiet(t, a.events.events)
 		stops := streamStoppedEvents(collected)
 		require.Len(t, stops, 1, "the real StreamStoppedEvent must not be duplicated")
 	})
@@ -365,4 +365,30 @@ func TestSlashSkillUsesRuntimeGuard(t *testing.T) {
 	resolved := a.ResolveInput(t.Context(), "/unsafe")
 	assert.Contains(t, resolved, "rejected by policy")
 	assert.NotContains(t, resolved, "untrusted instructions")
+}
+
+func TestApp_RunSkillFork_UnsupportedRuntime(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a := New(t.Context(), &mockRuntime{}, session.New())
+
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.RunSkillFork(runCtx, cancel, "commit", "please commit", nil)
+
+		synctest.Wait()
+
+		collected := collectUntilQuiet(t, a.events.events)
+		stops := streamStoppedEvents(collected)
+		require.Len(t, stops, 1, "expected a synthetic StreamStoppedEvent on unsupported runtime")
+
+		var errMsgs []string
+		for _, ev := range collected {
+			if errEv, ok := ev.(*runtime.ErrorEvent); ok {
+				errMsgs = append(errMsgs, errEv.Error)
+			}
+		}
+		require.Len(t, errMsgs, 1, "expected an ErrorEvent when SkillsRuntime is not implemented")
+		assert.Contains(t, errMsgs[0], "does not support fork-mode skills")
+	})
 }

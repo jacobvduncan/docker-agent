@@ -5,10 +5,15 @@ vars:
   GIT_TAG:
     sh: echo "${GIT_TAG:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}"
   GIT_COMMIT:
+    sh: echo "${GIT_COMMIT:-dev}"
+  RELEASE_GIT_COMMIT:
     sh: echo "${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo dev)}"
 
   # The small browser profile and the companion tags it needs; see cmd/wasm/README.md.
   WASM_SMALL_TAGS: docker_agent_wasm_small,docker_agent_no_hook_templates,docker_agent_no_js_expansion,nethttpomithttp2
+
+  # go_js_wasm_exec minus V8's background JIT, which can deadlock process.exit() in Node 24 (nodejs/node#66171).
+  WASM_EXEC: node --stack-size=8192 --no-maglev --no-concurrent-sparkplug $(go env GOROOT)/lib/wasm/wasm_exec_node.js
 
 env:
   GIT_TAG: "{{.GIT_TAG}}"
@@ -16,16 +21,25 @@ env:
 
 tasks:
   default:
-    desc: Run lint, test, and build
+    desc: Run lint, test, and build sequentially
     aliases: [dev]
-    deps: [lint, test, build]
+    cmds:
+      - task: lint
+      - task: test
+      - task: build
+
+  quick:
+    desc: Fast local feedback loop on changed Go packages (lint + test)
+    deps: [build-lint-runner]
+    cmds:
+      - bash ./scripts/quick-check.sh {{.CLI_ARGS}}
 
   build:
-    desc: Build the application binary
+    desc: Build the application binary (stripped for fast linking)
     aliases: [b]
     sources:
       - "**/*.go"
-      - pkg/model/provider/catalog/providers.json
+      - pkg/model/provider/catalog/providers/*.json
       - "**/*.template"
       - "**/*.txt"
       - "**/*.yml"
@@ -36,6 +50,11 @@ tasks:
       - bin/docker-agent
     cmds:
       - ./scripts/build.sh
+
+  build-debug:
+    desc: Build the application binary with DWARF debug symbols
+    cmds:
+      - DEBUG_BUILD=1 ./scripts/build.sh
 
   clean:
     desc: Remove the generated binary
@@ -76,6 +95,11 @@ tasks:
       - GOOS=js GOARCH=wasm go build ./pkg/tools/builtin/plan/ ./pkg/plans/
       - GOOS=wasip1 GOARCH=wasm go build ./pkg/tools/builtin/plan/ ./pkg/plans/
       - GOOS=plan9 GOARCH=amd64 go build ./pkg/tools/builtin/plan/ ./pkg/plans/
+
+  generate-providers:
+    desc: Regenerate the provider credentials table in docs/providers/overview/index.md from catalog JSON
+    cmds:
+      - go run ./scripts/genproviders
 
   generate-ts:
     desc: Generate the TypeScript SDK types and JSON Schemas from the Go API types
@@ -118,8 +142,31 @@ tasks:
       - mkdir -p "${HOME}/.docker/cli-plugins"
       - /bin/ln -sf "$(pwd)/bin/docker-agent" "${HOME}/.docker/cli-plugins/docker-agent"
 
+  build-lint-runner:
+    internal: true
+    sources:
+      - lint/**/*.go
+      - go.mod
+      - go.sum
+    generates:
+      - .cache/bin/lint{{exeExt}}
+    cmds:
+      - go build -ldflags="-s -w" -o .cache/bin/lint{{exeExt}} ./lint
+
+  build-gotestreport:
+    internal: true
+    sources:
+      - scripts/gotestreport/**/*.go
+      - go.mod
+      - go.sum
+    generates:
+      - .cache/bin/gotestreport{{exeExt}}
+    cmds:
+      - go build -ldflags="-s -w" -o .cache/bin/gotestreport{{exeExt}} ./scripts/gotestreport
+
   lint:
     desc: Run the linters
+    deps: [build-lint-runner]
     sources:
       - "**/*.go"
       - .golangci.yml
@@ -127,7 +174,7 @@ tasks:
       - go.sum
     cmds:
       - GOLANGCI_LINT_CACHE={{.TASKFILE_DIR}}/.cache/lint golangci-lint run --allow-parallel-runners
-      - go run ./lint .
+      - ./.cache/bin/lint{{exeExt}} .
       - go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum files are not tidy' && exit 1)
 
   format:
@@ -140,27 +187,44 @@ tasks:
 
   test:
     desc: Run tests
-    dotenv: [.env.test]
     cmds:
-      - go test ./...
+      - . ./scripts/test-env.sh ./... {{.CLI_ARGS}} && go test -ldflags="-w" ./... {{.CLI_ARGS}}
 
   test-ci:
     desc: Run tests with CI timing reports
-    dotenv: [.env.test]
+    deps: [build-gotestreport]
     cmds:
-      - set -o pipefail; go test -json ./... | go run ./scripts/gotestreport -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+      - set -o pipefail; . ./scripts/test-env.sh {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} && go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+
+  test-windows-pr:
+    desc: Run Windows CI timing tests on OS-sensitive packages
+    cmds:
+      - task: test-ci
+        vars:
+          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/lsp/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
+
+  check-tag-variants:
+    desc: Run tests for optional build-tag variants (no hook templates, no JS expansion)
+    cmds:
+      - go test -ldflags="-w" -count=1 -tags docker_agent_no_hook_templates -run HookTemplatesDisabled ./pkg/hooks ./pkg/hooks/builtins
+      - go test -ldflags="-w" -count=1 -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
+
+  warm-cross-cache:
+    desc: Compile cross-compile targets without executing tests to warm the CI build cache
+    cmds:
+      - task: check-plan-cross
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_hook_templates ./pkg/hooks ./pkg/hooks/builtins
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
 
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
-    dotenv: [.env.test]
     cmds:
-      - go test -race -shuffle=on ./...
+      - . ./scripts/test-env.sh -race ./... && go test -race -shuffle=on ./...
 
   test-race-ci:
     desc: Run Linux CI race tests with the generator isolated
-    dotenv: [.env.test]
     cmds:
-      - bash ./scripts/test-race-ci.sh
+      - . ./scripts/test-env.sh -race ./... && bash ./scripts/test-race-ci.sh
 
   test-wasm-providers:
     desc: Test explicit provider registration in the WASM demo (requires Node)
@@ -168,23 +232,34 @@ tasks:
       - task: test-wasm-js
       - go test ./e2e -run '^TestWasmProviderDependencies$'
 
+  prepare-wasm-small:
+    internal: true
+    sources:
+      - go.mod
+      - go.sum
+      - scripts/wasmsmall/**/*.go
+    generates:
+      - bin/wasm-small/small.mod
+    cmds:
+      - go run ./scripts/wasmsmall bin/wasm-small
+
   # The GOOS=js half of test-wasm-providers; the e2e check above already runs
   # under `task test`, so CI calls this to avoid recompiling the e2e package.
   test-wasm-js:
     desc: Run portable runtime, tool and provider tests under GOOS=js (requires Node)
+    deps: [prepare-wasm-small]
     cmds:
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - go run ./scripts/wasmsmall bin/wasm-small/test
-      - go test -mod=readonly -modfile=bin/wasm-small/test/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
-      - go test -mod=readonly -modfile=bin/wasm-small/test/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
-      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/test/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" pkg/model/provider/factory_js_openai_vendor_test.go
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
+      - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
+      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
 
   test-wasm-bridge:
     desc: Build WASM variants and test their JavaScript API under Node
@@ -199,13 +274,33 @@ tasks:
       - node cmd/wasm/smoke_test.js
       - node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
 
+  warm-wasm-js-cache:
+    desc: Compile WASM JS test targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null ./cmd/wasm ./pkg/hooks/builtins ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy ./pkg/tools/builtin/plan ./pkg/httpclient ./pkg/tools/mcp
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_rag ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_cloud ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} ./cmd/wasm
+      - go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2 github.com/openai/openai-go/v3
+
+  warm-wasm-bridge-cache:
+    desc: Compile WASM bridge targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o /dev/null ./cmd/wasm
+      - GOOS=js GOARCH=wasm go build -mod=readonly -modfile=bin/wasm-small/small.mod -trimpath -gcflags=all=-l -ldflags="-s -w" -tags {{.WASM_SMALL_TAGS}} -o /dev/null ./cmd/wasm
+      - go build -o /dev/null ./scripts/wasmpack
+      - GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/wasm
+
   build-wasm-small:
     desc: Build the size-optimised browser binary (requires Binaryen's wasm-opt)
+    deps: [prepare-wasm-small]
     preconditions:
       - sh: command -v wasm-opt
         msg: Install Binaryen to build the small WASM profile (CI uses version 132).
     cmds:
-      - go run ./scripts/wasmsmall bin/wasm-small
       - GOOS=js GOARCH=wasm go build -mod=readonly -modfile=bin/wasm-small/small.mod -trimpath -gcflags=all=-l -ldflags="-s -w" -tags {{.WASM_SMALL_TAGS}} -o bin/wasm-small/unpacked.wasm ./cmd/wasm
       - go run ./scripts/wasmpack -o bin/wasm-small/packed.wasm bin/wasm-small/unpacked.wasm
       - >-
@@ -220,14 +315,13 @@ tasks:
   test-binary:
     desc: Run tests on build binary
     deps: [deploy-local]
-    dotenv: [.env.test]
     cmds:
-      - go test -tags=binary_required ./e2e/binary/...
+      - . ./scripts/test-env.sh -tags=binary_required ./e2e/binary/... && go test -tags=binary_required ./e2e/binary/...
 
   build-local:
     desc: Build binaries for local host platform
     cmds:
-      - docker build --target=local --build-arg GIT_TAG --build-arg GIT_COMMIT --platform local --output=./dist .
+      - docker build --target=local --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} --platform local --output=./dist .
       - |
         if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
           mv ./dist/docker-agent ./dist/docker-agent.exe
@@ -236,22 +330,22 @@ tasks:
   cross:
     desc: Build binaries for multiple platforms
     cmds:
-      - docker buildx build --target=cross --build-arg GIT_TAG --build-arg GIT_COMMIT --platform linux/amd64,linux/arm64,linux/riscv64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64 --output=./dist .
+      - docker buildx build --target=cross --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} --platform linux/amd64,linux/arm64,linux/riscv64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64 --output=./dist .
 
   build-image:
     desc: Build Docker image
     cmds:
-      - docker build -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT .
+      - docker build -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} .
 
   push-image:
     desc: Build and Push Docker image
     cmds:
-      - docker buildx build --push --platform linux/amd64,linux/arm64 -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT .
+      - docker buildx build --push --platform linux/amd64,linux/arm64 -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} .
 
   template:
     desc: Build the sandbox template image with the locally-built binary
     cmds:
-      - docker buildx build --load --target=template --build-arg GIT_TAG --build-arg GIT_COMMIT -t docker/docker-agent-sbx-templates .
+      - docker buildx build --load --target=template --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} -t docker/docker-agent-sbx-templates .
 
   docs-serve:
     desc: Preview the documentation site locally with Hugo

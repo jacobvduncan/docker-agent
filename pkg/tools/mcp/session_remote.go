@@ -159,7 +159,7 @@ func (t *sessionRemoteTransport) Connect(ctx context.Context) (gomcp.Connection,
 func (c *sessionRemoteClient) forceClose() {
 	c.closeEvents()
 	c.closeSkills()
-	c.closeTasks()
+	_, tasks := c.getSessionAndTasks()
 	c.mu.Lock()
 	cancel, conn := c.cancel, c.connection
 	c.mu.Unlock()
@@ -168,6 +168,9 @@ func (c *sessionRemoteClient) forceClose() {
 	}
 	if conn != nil {
 		_ = conn.Close()
+	}
+	if tasks != nil {
+		tasks.close()
 	}
 }
 
@@ -233,6 +236,7 @@ func (h *sessionRemoteHTTP) RoundTrip(req *http.Request) (*http.Response, error)
 	for name, value := range h.headers {
 		clone.Header.Set(name, value)
 	}
+	applyEventParamHeaderRules(clone.Context(), clone.Header)
 	resp, err := h.base.RoundTrip(clone)
 	if err != nil {
 		finish()

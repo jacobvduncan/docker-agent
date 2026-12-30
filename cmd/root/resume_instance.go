@@ -162,6 +162,7 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 	if f.lean {
 		return nil, errors.New("--resume-instance is not supported in lean mode")
 	}
+	f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 	f.runConfig.GlobalHooks, err = resumeHooks()
 	if err != nil {
 		return nil, fmt.Errorf("resume security preflight: %w", err)
@@ -284,9 +285,7 @@ func (f *runExecFlags) instanceTabAppOpts(
 ) ([]app.Opt, func()) {
 	var opts []app.Opt
 	if includeTitleGen {
-		if gen := rt.TitleGenerator(ctx); gen != nil {
-			opts = append(opts, app.WithTitleGenerator(gen))
-		}
+		opts = appendTitleGeneratorOpt(ctx, rt, opts)
 	}
 	if ctrl != nil {
 		opts = append(opts, app.WithSnapshotController(ctrl))
@@ -329,12 +328,7 @@ func (f *runExecFlags) createInstanceTabRuntimeAndSession(
 		stopToolSets(ctx, loadResult.Team)
 		return nil, nil, nil, nil, err
 	}
-	cleanup := func() {
-		stopToolSets(ctx, loadResult.Team)
-		if err := rt.Close(); err != nil {
-			slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
-		}
-	}
+	cleanup := func() { closeRuntime(ctx, loadResult.Team, rt) }
 	return rt, sess, ctrl, cleanup, nil
 }
 
@@ -365,6 +359,7 @@ func (f *runExecFlags) buildInstanceTabRuntime(
 	}
 
 	sess.HideToolResults = f.hideToolResults
+	session.WithAgentLimits(agt)(sess)
 	applyStoredModelOverrides(ctx, localRt, sess)
 	return localRt, ctrl, nil
 }

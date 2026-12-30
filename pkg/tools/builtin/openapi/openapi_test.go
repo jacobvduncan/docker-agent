@@ -1,20 +1,30 @@
 package openapi
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/js"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/upstream"
 	"github.com/docker/docker-agent/pkg/useragent"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -393,6 +403,61 @@ func TestOpenAPITool_InvalidSpecURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to fetch OpenAPI spec")
 }
 
+func TestOpenAPITool_KeepsSpecCredentialsOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for target, want := range map[string]string{
+		"http://user:secret@127.0.0.1:1/spec.json?token=secret":    "from http://127.0.0.1:1/spec.json: dial tcp",
+		"http://user:secret@127.0.0.1:port/spec.json?token=secret": "invalid port",
+		"example.com/spec.json?token=secret":                       "from example.com/spec.json: unsupported protocol scheme",
+		"user:secret@example.com/spec.json":                        "from user:: unsupported protocol scheme",
+	} {
+		_, err := New(target, nil, WithAllowPrivateIPs(true)).Tools(t.Context())
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestOpenAPITool_KeepsRedirectTargetsOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for location, want := range map[string]string{
+		"http://localhost:port/?token=\"secret":      "/spec.json: failed to parse Location header (hidden)",
+		"http://user:secret@localhost/?token=secret": "/spec.json: refusing HTTPS downgrade redirect to (hidden)",
+	} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		client := srv.Client()
+		client.Transport = upstream.NewHeaderTransportWithResolverForOrigin(client.Transport, srv.URL, nil, nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/spec.json?token=secret", http.NoBody)
+		require.NoError(t, err)
+
+		_, err = client.Do(req) //nolint:bodyclose // it fails
+		err = New(req.URL.String(), nil).fetchError(err)
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestOpenAPITool_KeepsSpecContentOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for spec, want := range map[string]string{
+		`{"openapi": "3.0.0", "servers": [{"url": "/api%zz?token=secret"}]}`: "failed to resolve server URL: invalid URL escape (hidden)",
+		`{"openapi": "3.0.0", "servers": [{"url": "//user:secret"}]}`:        "failed to resolve server URL: invalid port (hidden) after host",
+		"openapi: 3.0.0\nservers:\n  - url: /api?token=secret\n bad: [":      "failed to parse OpenAPI spec: [4:2] invalid YAML or JSON",
+		`{"openapi": "3.0.0", "token=secret": 1, "token=secret": 2}`:         "failed to parse OpenAPI spec: [1:41] invalid YAML or JSON",
+		`{"openapi": "token=secret"}`:                                        "unsupported openapi version (expected 3.x)",
+	} {
+		_, err := newOpenAPIToolForTest(serveSpec(t, spec).URL, nil).Tools(t.Context())
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
 func TestOpenAPITool_RejectsLocalSpecURL(t *testing.T) {
 	t.Parallel()
 
@@ -671,44 +736,1218 @@ func TestOpenAPITool_EnumAndDefaultValueTypes(t *testing.T) {
 	}
 }
 
-type stubNodeDecoder struct {
-	value any
-	err   error
-}
-
-func (d stubNodeDecoder) Decode(target any) error {
-	*target.(*any) = d.value
-	return d.err
-}
-
-func TestYAMLNodeToValue(t *testing.T) {
+func TestNormalizeYAMLValue(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name  string
-		value any
+		name string
+		in   any
+		want any
 	}{
-		{"string", "active"},
-		{"integer", 25},
-		{"float", 1.5},
-		{"boolean", false},
-		{"null", nil},
-		{"sequence", []any{1, "two", nil}},
-		{"mapping", map[string]any{"enabled": true}},
+		{"string", "active", "active"},
+		{"uint64 to int", uint64(25), 25},
+		{"int64 to int", int64(-3), -3},
+		{"float", 1.5, 1.5},
+		{"boolean", false, false},
+		{"null", nil, nil},
+		{"sequence", []any{uint64(1), "two", nil}, []any{1, "two", nil}},
+		{"ordered map", yaml.MapSlice{{Key: "enabled", Value: true}, {Key: "count", Value: uint64(2)}}, map[string]any{"enabled": true, "count": 2}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.value, yamlNodeToValue(stubNodeDecoder{value: tt.value}, "fallback"))
+			assert.Equal(t, tt.want, normalizeYAMLValue(tt.in))
 		})
 	}
 }
 
-func TestYAMLNodeToValue_DecodeError(t *testing.T) {
+func TestParseOpenAPISpec_YAMLAndRefs(t *testing.T) {
 	t.Parallel()
 
-	decoder := stubNodeDecoder{value: "partial", err: errors.New("decode failed")}
-	assert.Equal(t, "raw value", yamlNodeToValue(decoder, "raw value"))
-	assert.Empty(t, yamlNodeToValue(decoder, ""))
+	yamlSpec := `
+openapi: "3.1.0"
+info:
+  title: Ref API
+  version: "1.0.0"
+servers:
+  - url: https://api.example.com/v1
+paths:
+  /items/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ItemID"
+    post:
+      operationId: updateItem
+      requestBody:
+        $ref: "#/components/requestBodies/ItemUpdate"
+      responses:
+        "200":
+          description: ok
+components:
+  parameters:
+    ItemID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: [string, "null"]
+  requestBodies:
+    ItemUpdate:
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UpdatePayload"
+  schemas:
+    UpdatePayload:
+      type: object
+      required: [count]
+      properties:
+        count:
+          $ref: "#/components/schemas/Count"
+    Count:
+      type: [integer, "null"]
+      default: 10
+`
+	doc, err := parseOpenAPISpec([]byte(yamlSpec))
+	require.NoError(t, err)
+	require.Len(t, doc.Servers, 1)
+	assert.Equal(t, "https://api.example.com/v1", doc.Servers[0].URL)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	assert.Equal(t, "updateItem", op.OperationID)
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, "id", op.Parameters[0].Name)
+	assert.True(t, op.Parameters[0].Required)
+	assert.Equal(t, "string", op.Parameters[0].Schema["type"])
+
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1)
+	assert.Equal(t, "count", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "integer", op.RequestBody.Properties[0].Schema["type"])
+	assert.Equal(t, 10, op.RequestBody.Properties[0].Schema["default"])
+	assert.Equal(t, []string{"count"}, op.RequestBody.Required)
+}
+
+func TestParseOpenAPISpec_CircularRefAndInvalid(t *testing.T) {
+	t.Parallel()
+
+	circularSpec := `{
+		"openapi": "3.0.0",
+		"paths": {
+			"/loop": {
+				"get": {
+					"operationId": "loop",
+					"parameters": [{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/A"}}]
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"A": {"$ref": "#/components/schemas/B"},
+				"B": {"$ref": "#/components/schemas/A"}
+			}
+		}
+	}`
+	doc, err := parseOpenAPISpec([]byte(circularSpec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths[0].Operations[0].Operation.Parameters, 1)
+	assert.Equal(t, "string", doc.Paths[0].Operations[0].Operation.Parameters[0].Schema["type"])
+
+	_, err = parseOpenAPISpec([]byte(`not: [valid`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to parse OpenAPI spec")
+
+	_, err = parseOpenAPISpec([]byte(`{"info": {"title": "no version"}}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing openapi version field")
+}
+
+func TestParseOpenAPISpec_RejectsSwagger2AndUnsupportedVersions(t *testing.T) {
+	t.Parallel()
+
+	swaggerSpec := `{
+		"swagger": "2.0",
+		"info": {"title": "Legacy", "version": "1.0.0"},
+		"host": "api.example.com",
+		"basePath": "/v1",
+		"paths": {"/pets": {"get": {"operationId": "listPets", "responses": {"200": {"description": "ok"}}}}}
+	}`
+	_, err := parseOpenAPISpec([]byte(swaggerSpec))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Swagger 2.0 is not supported")
+
+	specServer := serveSpec(t, swaggerSpec)
+	_, err = newOpenAPIToolForTest(specServer.URL+"/swagger.json", nil).Tools(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Swagger 2.0 is not supported")
+
+	for _, tt := range []struct {
+		name string
+		spec string
+	}{
+		{"openapi 2.0", `{"openapi": "2.0", "paths": {}}`},
+		{"openapi 4.0.0", `{"openapi": "4.0.0", "paths": {}}`},
+		{"non-string version", `{"openapi": 3, "paths": {}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseOpenAPISpec([]byte(tt.spec))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unsupported openapi version")
+		})
+	}
+}
+
+func TestParseOpenAPISpec_PercentEncodedPointers(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.0.3",
+		"info": {"title": "Encoded Pointers", "version": "1.0.0"},
+		"paths": {
+			"/pets": {
+				"get": {
+					"operationId": "getPets",
+					"parameters": [
+						{"name": "slash_path", "in": "query", "schema": {"$ref": "#/components%2Fschemas%2FPet"}},
+						{"name": "leading_slash", "in": "query", "schema": {"$ref": "#%2Fcomponents%2Fschemas%2FPet"}},
+						{"name": "tilde_space", "in": "query", "schema": {"$ref": "#/components%2Fschemas%2FMy%7E1Pet%7E01%20V2"}}
+					]
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Pet": {"type": "integer", "description": "Pet ID"},
+				"My/Pet~1 V2": {"type": "boolean", "description": "Special key"}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	params := doc.Paths[0].Operations[0].Operation.Parameters
+	require.Len(t, params, 3)
+	assert.Equal(t, "integer", params[0].Schema["type"])
+	assert.Equal(t, "Pet ID", params[0].Schema["description"])
+	assert.Equal(t, "integer", params[1].Schema["type"])
+	assert.Equal(t, "boolean", params[2].Schema["type"])
+	assert.Equal(t, "Special key", params[2].Schema["description"])
+}
+
+func TestParseOpenAPISpec_RefSiblingConjunction(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Sibling Conjunction", "version": "1.0.0"},
+		"paths": {
+			"/items": {
+				"post": {
+					"operationId": "createItem",
+					"parameters": [
+						{
+							"name": "mode",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/Mode",
+								"enum": ["b", "c"],
+								"description": "narrowed"
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BaseBody",
+									"required": ["extra"],
+									"properties": {
+										"extra": {"type": "integer"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Mode": {
+					"type": "string",
+					"enum": ["a", "b"]
+				},
+				"BaseBody": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": {"type": "string"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, []any{"b"}, op.Parameters[0].Schema["enum"])
+	assert.Equal(t, "narrowed", op.Parameters[0].Schema["description"])
+
+	require.NotNil(t, op.RequestBody)
+	assert.Equal(t, []string{"id", "extra"}, op.RequestBody.Required)
+	require.Len(t, op.RequestBody.Properties, 2)
+	assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "extra", op.RequestBody.Properties[1].Name)
+}
+
+func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Sibling Edge Cases", "version": "1.0.0"},
+		"paths": {
+			"/edge": {
+				"post": {
+					"operationId": "edgeOp",
+					"parameters": [
+						{
+							"name": "empty_enum",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/OnlyA",
+								"enum": ["b"]
+							}
+						},
+						{
+							"name": "numeric_enum",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumEnum",
+								"enum": [1.0, {"v": [2.0]}]
+							}
+						},
+						{
+							"name": "narrow_to_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumberOrNull",
+								"type": ["integer", "string"]
+							}
+						},
+						{
+							"name": "int_with_number",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/IntOnly",
+								"type": "number"
+							}
+						},
+						{
+							"name": "disjoint_types",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/OnlyString",
+								"type": "integer"
+							}
+						},
+						{
+							"name": "nullable_number_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumberOrNull",
+								"type": ["integer", "null"]
+							}
+						},
+						{
+							"name": "null_first_number_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NullOrNumber",
+								"type": ["null", "integer"]
+							}
+						},
+						{
+							"name": "direct_null_first",
+							"in": "query",
+							"schema": {
+								"type": ["null", "string"]
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BodyWithCount",
+									"properties": {
+										"count": {"enum": [2.0, 3]}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"OnlyA": {"type": "string", "enum": ["a"]},
+				"NumEnum": {"type": "number", "enum": [1, {"v": [2]}, 3]},
+				"NumberOrNull": {"type": ["number", "null"]},
+				"NullOrNumber": {"type": ["null", "number"]},
+				"IntOnly": {"type": "integer"},
+				"OnlyString": {"type": "string"},
+				"BodyWithCount": {
+					"type": "object",
+					"properties": {
+						"count": {"type": "integer", "enum": [1, 2]}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 8)
+
+	// Disjoint enum intersection preserves an explicit empty enum slice.
+	enumEmpty, ok := op.Parameters[0].Schema["enum"]
+	require.True(t, ok)
+	assert.Equal(t, []any{}, enumEmpty)
+
+	// Numeric equality matches 1 == 1.0 and {"v":[2]} == {"v":[2.0]}.
+	assert.Equal(t, []any{1, map[string]any{"v": []any{2}}}, op.Parameters[1].Schema["enum"])
+
+	// Number & integer subtypes narrow to integer in both directions.
+	assert.Equal(t, "integer", op.Parameters[2].Schema["type"])
+	assert.Equal(t, "integer", op.Parameters[3].Schema["type"])
+
+	// Disjoint types mark the schema unsatisfiable via an empty enum.
+	disjointEnum, ok := op.Parameters[4].Schema["enum"]
+	require.True(t, ok)
+	assert.Equal(t, []any{}, disjointEnum)
+
+	// Nullable unions collapse to the non-null intersected type regardless of null position.
+	assert.Equal(t, "integer", op.Parameters[5].Schema["type"])
+	assert.Equal(t, "integer", op.Parameters[6].Schema["type"])
+	assert.Equal(t, "string", op.Parameters[7].Schema["type"])
+
+	// Overlapping properties merge constraints instead of overwriting.
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1)
+	assert.Equal(t, "count", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "integer", op.RequestBody.Properties[0].Schema["type"])
+	assert.Equal(t, []any{2}, op.RequestBody.Properties[0].Schema["enum"])
+}
+
+func TestParseOpenAPISpec_OverlappingPropertyRefs(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Overlapping Property Refs", "version": "1.0.0"},
+		"paths": {
+			"/items": {
+				"post": {
+					"operationId": "createItem",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BaseBody",
+									"properties": {
+										"mode": {"$ref": "#/components/schemas/ModeB"},
+										"tag": {"$ref": "#/components/schemas/TagSub"}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"/nodes": {
+				"post": {
+					"operationId": "createNode",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Node",
+									"properties": {
+										"child": {"description": "nested"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"ModeA": {"type": "string", "enum": ["a", "b"]},
+				"ModeB": {"type": "string", "enum": ["b", "c"]},
+				"TagSub": {"type": "string", "enum": ["y", "z"]},
+				"BaseBody": {
+					"type": "object",
+					"properties": {
+						"mode": {"$ref": "#/components/schemas/ModeA"},
+						"tag": {"type": "string", "enum": ["x", "y"]}
+					}
+				},
+				"Node": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Node"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 2)
+
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	require.Len(t, body.Properties, 2)
+	assert.Equal(t, "mode", body.Properties[0].Name)
+	assert.Equal(t, "string", body.Properties[0].Schema["type"])
+	assert.Equal(t, []any{"b"}, body.Properties[0].Schema["enum"])
+	assert.Equal(t, "tag", body.Properties[1].Name)
+	assert.Equal(t, []any{"y"}, body.Properties[1].Schema["enum"])
+
+	nodeBody := doc.Paths[1].Operations[0].Operation.RequestBody
+	require.NotNil(t, nodeBody)
+	require.Len(t, nodeBody.Properties, 1)
+	assert.Equal(t, "child", nodeBody.Properties[0].Name)
+	assert.Equal(t, "object", nodeBody.Properties[0].Schema["type"])
+	assert.Equal(t, "nested", nodeBody.Properties[0].Schema["description"])
+}
+
+func TestParseOpenAPISpec_RefSiblingVersionAndObjectRules(t *testing.T) {
+	t.Parallel()
+
+	t.Run("openapi 3.0 ignores ref siblings", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.0.3",
+			"info": {"title": "OAS 3.0 Refs", "version": "1.0.0"},
+			"paths": {
+				"/items": {
+					"post": {
+						"operationId": "createItem",
+						"parameters": [
+							{
+								"$ref": "#/components/parameters/SharedParam",
+								"description": "ignored",
+								"required": true,
+								"name": "other"
+							},
+							{
+								"name": "mode",
+								"in": "query",
+								"schema": {
+									"$ref": "#/components/schemas/Mode",
+									"enum": ["b"],
+									"description": "ignored"
+								}
+							}
+						],
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {
+										"$ref": "#/components/schemas/BaseBody",
+										"required": ["extra"],
+										"properties": {
+											"extra": {"type": "integer"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"parameters": {
+					"SharedParam": {
+						"name": "q",
+						"in": "query",
+						"description": "shared",
+						"required": false,
+						"schema": {"type": "string"}
+					}
+				},
+				"schemas": {
+					"Mode": {
+						"type": "string",
+						"enum": ["a", "b"],
+						"description": "base"
+					},
+					"BaseBody": {
+						"type": "object",
+						"required": ["id"],
+						"properties": {
+							"id": {"type": "string"}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		op := doc.Paths[0].Operations[0].Operation
+		require.Len(t, op.Parameters, 2)
+
+		assert.Equal(t, "q", op.Parameters[0].Name)
+		assert.Equal(t, "shared", op.Parameters[0].Description)
+		assert.False(t, op.Parameters[0].Required)
+
+		assert.Equal(t, []any{"a", "b"}, op.Parameters[1].Schema["enum"])
+		assert.Equal(t, "base", op.Parameters[1].Schema["description"])
+
+		require.NotNil(t, op.RequestBody)
+		assert.Equal(t, []string{"id"}, op.RequestBody.Required)
+		require.Len(t, op.RequestBody.Properties, 1)
+		assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	})
+
+	t.Run("openapi 3.1 non-schema reference objects only override summary and description", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "OAS 3.1 Reference Objects", "version": "1.0.0"},
+			"paths": {
+				"/items": {
+					"post": {
+						"operationId": "createItem",
+						"parameters": [
+							{
+								"$ref": "#/components/parameters/SharedParam",
+								"description": "custom",
+								"summary": "ignored",
+								"name": "other",
+								"in": "path",
+								"required": true,
+								"schema": {"type": "integer"}
+							}
+						],
+						"requestBody": {
+							"$ref": "#/components/requestBodies/SharedBody",
+							"content": {
+								"application/json": {
+									"schema": {
+										"type": "object",
+										"properties": {
+											"injected": {"type": "string"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"parameters": {
+					"SharedParam": {
+						"name": "q",
+						"in": "query",
+						"description": "shared",
+						"required": false,
+						"schema": {"type": "string"}
+					}
+				},
+				"requestBodies": {
+					"SharedBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"id": {"type": "string"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		op := doc.Paths[0].Operations[0].Operation
+		require.Len(t, op.Parameters, 1)
+
+		assert.Equal(t, "q", op.Parameters[0].Name)
+		assert.Equal(t, "query", op.Parameters[0].In)
+		assert.Equal(t, "custom", op.Parameters[0].Description)
+		assert.False(t, op.Parameters[0].Required)
+		assert.Equal(t, "string", op.Parameters[0].Schema["type"])
+
+		require.NotNil(t, op.RequestBody)
+		require.Len(t, op.RequestBody.Properties, 1)
+		assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	})
+
+	t.Run("recursive property truncation preserves type and enforces incompatible constraints", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Recursive Truncation", "version": "1.0.0"},
+			"paths": {
+				"/nodes": {
+					"post": {
+						"operationId": "createNode",
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {
+										"$ref": "#/components/schemas/NodeAlias",
+										"properties": {
+											"child": {"description": "nested"},
+											"bad": {"type": "string", "description": "wrong"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"schemas": {
+					"NodeAlias": {"$ref": "#/components/schemas/Node"},
+					"Node": {
+						"type": "object",
+						"properties": {
+							"child": {"$ref": "#/components/schemas/NodeAlias"},
+							"bad": {"$ref": "#/components/schemas/NodeAlias"}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		body := doc.Paths[0].Operations[0].Operation.RequestBody
+		require.NotNil(t, body)
+		require.Len(t, body.Properties, 2)
+
+		assert.Equal(t, "child", body.Properties[0].Name)
+		assert.Equal(t, "object", body.Properties[0].Schema["type"])
+		assert.Equal(t, "nested", body.Properties[0].Schema["description"])
+
+		assert.Equal(t, "bad", body.Properties[1].Name)
+		badEnum, ok := body.Properties[1].Schema["enum"]
+		require.True(t, ok)
+		assert.Equal(t, []any{}, badEnum)
+	})
+}
+
+func TestParseOpenAPISpec_NestedRecursivePropertyRefs(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Nested Recursive Refs", "version": "1.0.0"},
+		"paths": {
+			"/pair": {
+				"post": {
+					"operationId": "createPair",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PairBase",
+									"properties": {
+										"node": {"$ref": "#/components/schemas/Right"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Left": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Left"}
+					}
+				},
+				"Right": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Right"}
+					}
+				},
+				"PairBase": {
+					"type": "object",
+					"properties": {
+						"node": {"$ref": "#/components/schemas/Left"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	require.Len(t, body.Properties, 1)
+	assert.Equal(t, "node", body.Properties[0].Name)
+	assert.Equal(t, "object", body.Properties[0].Schema["type"])
+}
+
+func TestParseOpenAPISpec_ExcludesHeaderAndCookieParameters(t *testing.T) {
+	t.Parallel()
+
+	var receivedURL string
+	var receivedHeaders http.Header
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedURL = r.URL.String()
+		receivedHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := `{
+		"openapi": "3.0.3",
+		"info": {"title": "Locations", "version": "1.0.0"},
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/items/{id}": {
+				"parameters": [
+					{"name": "X-API-Key", "in": "header", "required": true, "schema": {"type": "string"}},
+					{"name": "session", "in": "cookie", "required": true, "schema": {"type": "string"}},
+					{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+				],
+				"get": {
+					"operationId": "getItem",
+					"parameters": [
+						{"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+						{"name": "verbose", "in": "query", "schema": {"type": "boolean"}}
+					],
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	schema := toolsList[0].Parameters.(map[string]any)
+	props := schema["properties"].(map[string]any)
+	assert.Contains(t, props, "id")
+	assert.Contains(t, props, "verbose")
+	assert.NotContains(t, props, "X-API-Key")
+	assert.NotContains(t, props, "session")
+	assert.NotContains(t, props, "X-Trace")
+	assert.Equal(t, []string{"id"}, schema["required"])
+
+	res := callTool(t, toolsList[0], `{"id":"42","verbose":true}`)
+	assert.False(t, res.IsError)
+	assert.Equal(t, "/items/42?verbose=true", receivedURL)
+	assert.Empty(t, receivedHeaders.Get("X-API-Key"))
+}
+
+func TestParseOpenAPISpec_DiamondRefMemoization(t *testing.T) {
+	t.Parallel()
+
+	var schemas strings.Builder
+	for i := range 29 {
+		fmt.Fprintf(&schemas,
+			`"L%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/L%d"},"b":{"$ref":"#/components/schemas/L%d"}}},`,
+			i, i+1, i+1)
+		fmt.Fprintf(&schemas,
+			`"R%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/R%d"},"b":{"$ref":"#/components/schemas/R%d"}}},`,
+			i, i+1, i+1)
+	}
+	schemas.WriteString(`"L29":{"type":"object","properties":{"leaf":{"type":"string"}}},`)
+	schemas.WriteString(`"R29":{"type":"object","properties":{"leaf":{"type":"string"}}}`)
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/diamond": {
+				"post": {
+					"operationId": "diamond",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/L0",
+									"properties": {
+										"a": {"$ref": "#/components/schemas/R1"},
+										"b": {"$ref": "#/components/schemas/R1"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {"schemas": {` + schemas.String() + `}}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	assert.Len(t, body.Properties, 2)
+}
+
+func TestParseOpenAPISpec_ResolutionBudgetExceeded(t *testing.T) {
+	t.Parallel()
+
+	// Use inline sibling descriptions so overlapping merges bypass pair caching.
+	var schemas strings.Builder
+	for i := range 14 {
+		fmt.Fprintf(&schemas,
+			`"L%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/L%d","description":"l"},"b":{"$ref":"#/components/schemas/L%d","description":"l"}}},`,
+			i, i+1, i+1)
+		fmt.Fprintf(&schemas,
+			`"R%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/R%d","description":"r"},"b":{"$ref":"#/components/schemas/R%d","description":"r"}}},`,
+			i, i+1, i+1)
+	}
+	schemas.WriteString(`"L14":{"type":"object","properties":{"leaf":{"type":"string"}}},`)
+	schemas.WriteString(`"R14":{"type":"object","properties":{"leaf":{"type":"string"}}}`)
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/blowup": {
+				"post": {
+					"operationId": "blowup",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/L0",
+									"properties": {
+										"a": {"$ref": "#/components/schemas/R1","description":"r"},
+										"b": {"$ref": "#/components/schemas/R1","description":"r"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {"schemas": {` + schemas.String() + `}}
+	}`
+
+	_, err := parseOpenAPISpec([]byte(spec))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "complexity limit")
+}
+
+func TestParseOpenAPISpec_LargeEnumAndPropertyMerge(t *testing.T) {
+	t.Parallel()
+
+	var enumA, enumB strings.Builder
+	for i := range 2000 {
+		if i > 0 {
+			enumA.WriteByte(',')
+			enumB.WriteByte(',')
+		}
+		fmt.Fprintf(&enumA, "%d", i)
+		if i == 0 {
+			enumB.WriteString("1999.0")
+		} else {
+			fmt.Fprintf(&enumB, "%d", i+10000)
+		}
+	}
+
+	var propsBase, propsOverlay strings.Builder
+	for i := range 1000 {
+		if i > 0 {
+			propsBase.WriteByte(',')
+		}
+		fmt.Fprintf(&propsBase, `"p%d":{"type":"string"}`, i)
+	}
+	propsOverlay.WriteString(`"p0":{"enum":["ok"]}`)
+	for i := 1000; i < 1999; i++ {
+		fmt.Fprintf(&propsOverlay, `,"p%d":{"type":"integer"}`, i)
+	}
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/large": {
+				"post": {
+					"operationId": "largeMerge",
+					"parameters": [
+						{
+							"name": "choice",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/EnumA",
+								"enum": [` + enumB.String() + `]
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PropsBase",
+									"properties": {` + propsOverlay.String() + `}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"EnumA": {"type": "number", "enum": [` + enumA.String() + `]},
+				"PropsBase": {"type": "object", "properties": {` + propsBase.String() + `}}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, []any{1999}, op.Parameters[0].Schema["enum"])
+
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1999)
+	assert.Equal(t, "p0", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, []any{"ok"}, op.RequestBody.Properties[0].Schema["enum"])
+	assert.Equal(t, "p1998", op.RequestBody.Properties[1998].Name)
+}
+
+func TestParseOpenAPISpec_PathItemRefWithLocalSiblings(t *testing.T) {
+	t.Parallel()
+
+	for _, oasVersion := range []string{"3.0.3", "3.1.0"} {
+		t.Run("openapi "+oasVersion, func(t *testing.T) {
+			t.Parallel()
+
+			spec := `{
+				"openapi": "` + oasVersion + `",
+				"info": {"title": "PathItem Ref Siblings", "version": "1.0.0"},
+				"paths": {
+					"/items/{id}": {
+						"$ref": "#/components/pathItems/SharedItem",
+						"parameters": [
+							{"name": "filter", "in": "query", "schema": {"type": "string"}}
+						],
+						"post": {
+							"operationId": "createItem",
+							"requestBody": {
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"properties": {"name": {"type": "string"}}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"components": {
+					"pathItems": {
+						"SharedItem": {
+							"parameters": [
+								{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+							],
+							"get": {
+								"operationId": "getItem",
+								"responses": {"200": {"description": "ok"}}
+							}
+						}
+					}
+				}
+			}`
+
+			doc, err := parseOpenAPISpec([]byte(spec))
+			require.NoError(t, err)
+			require.Len(t, doc.Paths, 1)
+			assert.Equal(t, "/items/{id}", doc.Paths[0].Path)
+
+			ops := doc.Paths[0].Operations
+			require.Len(t, ops, 2)
+			assert.Equal(t, http.MethodGet, ops[0].Method)
+			assert.Equal(t, "getItem", ops[0].Operation.OperationID)
+			require.Len(t, ops[0].Operation.Parameters, 2)
+			assert.Equal(t, "id", ops[0].Operation.Parameters[0].Name)
+			assert.Equal(t, "filter", ops[0].Operation.Parameters[1].Name)
+
+			assert.Equal(t, http.MethodPost, ops[1].Method)
+			assert.Equal(t, "createItem", ops[1].Operation.OperationID)
+			require.Len(t, ops[1].Operation.Parameters, 2)
+			assert.Equal(t, "id", ops[1].Operation.Parameters[0].Name)
+			assert.Equal(t, "filter", ops[1].Operation.Parameters[1].Name)
+			require.NotNil(t, ops[1].Operation.RequestBody)
+			require.Len(t, ops[1].Operation.RequestBody.Properties, 1)
+			assert.Equal(t, "name", ops[1].Operation.RequestBody.Properties[0].Name)
+		})
+	}
+}
+
+func TestParseOpenAPISpec_SkipsNonPathKeysInPathsObject(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Paths Filter", "version": "1.0.0"},
+		"paths": {
+			"x-metadata": {
+				"get": {
+					"operationId": "extensionOp",
+					"responses": {"200": {"description": "ignored"}}
+				}
+			},
+			"@evil.example/steal": {
+				"get": {
+					"operationId": "badPathOp",
+					"responses": {"200": {"description": "ignored"}}
+				}
+			},
+			"/items": {
+				"get": {
+					"operationId": "listItems",
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	assert.Equal(t, "/items", doc.Paths[0].Path)
+	require.Len(t, doc.Paths[0].Operations, 1)
+	assert.Equal(t, "listItems", doc.Paths[0].Operations[0].Operation.OperationID)
+}
+
+func TestParseOpenAPISpec_LongRefChainMemoryAndBudget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pure ref chain succeeds linearly", func(t *testing.T) {
+		t.Parallel()
+
+		var schemas strings.Builder
+		for i := range 499 {
+			fmt.Fprintf(&schemas, `"P%d":{"$ref":"#/components/schemas/P%d"},`, i, i+1)
+		}
+		schemas.WriteString(`"P499":{"$ref":"#/components/schemas/Leaf"},`)
+		schemas.WriteString(`"Leaf":{"type":"integer","enum":[1,2]}`)
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Linear Ref Chain", "version": "1.0.0"},
+			"paths": {
+				"/chain": {
+					"get": {
+						"operationId": "getChain",
+						"parameters": [
+							{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/P0"}}
+						],
+						"responses": {"200": {"description": "ok"}}
+					}
+				}
+			},
+			"components": {"schemas": {` + schemas.String() + `}}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		require.Len(t, doc.Paths, 1)
+		params := doc.Paths[0].Operations[0].Operation.Parameters
+		require.Len(t, params, 1)
+		assert.Equal(t, "integer", params[0].Schema["type"])
+		assert.Equal(t, []any{1, 2}, params[0].Schema["enum"])
+	})
+
+	t.Run("chained sibling copies over large base hit budget", func(t *testing.T) {
+		t.Parallel()
+
+		var baseProps strings.Builder
+		for i := range 1000 {
+			if i > 0 {
+				baseProps.WriteByte(',')
+			}
+			fmt.Fprintf(&baseProps, `"p%d":{"type":"string"}`, i)
+		}
+
+		var schemas strings.Builder
+		for i := range 699 {
+			fmt.Fprintf(&schemas,
+				`"C%d":{"$ref":"#/components/schemas/C%d","properties":{"p0":{"description":"d"}}},`,
+				i, i+1)
+		}
+		schemas.WriteString(`"C699":{"type":"object","properties":{` + baseProps.String() + `}}`)
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Chained Copies", "version": "1.0.0"},
+			"paths": {
+				"/chain-copy": {
+					"post": {
+						"operationId": "chainCopy",
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {"$ref": "#/components/schemas/C0"}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {"schemas": {` + schemas.String() + `}}
+		}`
+
+		_, err := parseOpenAPISpec([]byte(spec))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "complexity limit")
+	})
 }
 
 type testEnvProvider map[string]string
@@ -716,4 +1955,255 @@ type testEnvProvider map[string]string
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
 	val, found := (*p)[name]
 	return val, found
+}
+
+func TestOpenAPITool_PreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var receivedPath, receivedQuery, receivedBody string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		receivedPath, receivedQuery, receivedBody = r.URL.Path, r.URL.RawQuery, string(body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Test", "version": "1.0.0" },
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/users/{userId}": {
+				"post": {
+					"operationId": "updateUser",
+					"parameters": [
+						{"name": "userId", "in": "path", "required": true, "schema": {"type": "integer"}},
+						{"name": "since", "in": "query", "schema": {"type": "integer"}}
+					],
+					"responses": { "200": {"description": "ok"} }
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	result := callTool(t, toolsList[0], `{"userId": 1000000, "since": 1766000000, "body_id": 9007199254740993}`)
+
+	assert.False(t, result.IsError)
+	assert.Equal(t, "/users/1000000", receivedPath)
+	assert.Equal(t, "since=1766000000", receivedQuery)
+	assert.Equal(t, `{"id":9007199254740993}`, receivedBody)
+}
+
+func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, value, want string
+	}{
+		{name: "integer", value: `9007199254740993`, want: "9007199254740993"},
+		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
+		{name: "exponent", value: `1e6`, want: "1e6"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var args openAPICallArgs
+			require.NoError(t, json.Unmarshal([]byte(`{"id": `+tt.value+`, "since": `+tt.value+`}`), &args))
+
+			path, query, _ := (&openAPIHandler{path: "/items/{id}"}).classifyParams(args)
+
+			assert.Equal(t, "/items/"+url.PathEscape(tt.want), path)
+			assert.Equal(t, tt.want, query.Get("since"))
+		})
+	}
+}
+
+// The fetched spec picks the API server: a header read from the caller's
+// request reaches another origin than the spec's only when the operator lists
+// it, and never the origin a redirect leads to.
+func TestOpenAPITool_CallerHeadersStayOnAllowedOrigins(t *testing.T) {
+	t.Parallel()
+
+	absolute := func(u *url.URL) (string, string) { return `"servers": [{"url": "` + u.String() + `"}],`, "/data" }
+	runCallerHeaderCases(t, []callerHeaderCase{
+		{
+			name:    "absolute server",
+			spec:    absolute,
+			wantAPI: []string{absentHeader, "static"},
+		},
+		{
+			name:    "scheme-relative server",
+			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "//` + u.Host + `"}],`, "/data" },
+			wantAPI: []string{absentHeader, "static"},
+		},
+		{
+			name:    "upper-case scheme",
+			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "HTTP://` + u.Host + `"}],`, "/data" },
+			wantAPI: []string{absentHeader, "static"},
+		},
+		{
+			name:    "listed origin",
+			spec:    absolute,
+			allow:   true,
+			wantAPI: []string{"Bearer person-token", "static"},
+		},
+	})
+}
+
+const absentHeader = "<absent>"
+
+type callerHeaderCase struct {
+	name string
+	// authorization is the configured Authorization value; empty reads
+	// ${headers.X-Forwarded-Access-Token}.
+	authorization string
+	// spec returns the servers and the path of the spec for an API at apiURL.
+	spec  func(apiURL *url.URL) (servers, path string)
+	allow bool
+	// wantSpec is the Authorization the spec's origin gets; empty is the caller's token.
+	wantSpec string
+	wantAPI  []string
+}
+
+// runCallerHeaderCases calls an API the spec places on another origin and
+// checks the Authorization and X-Static each server received.
+func runCallerHeaderCases(t *testing.T, tests []callerHeaderCase) {
+	t.Helper()
+
+	const absent = absentHeader
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			got := map[string][]string{}
+			record := func(where string, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				auth := absent
+				if v, ok := r.Header["Authorization"]; ok {
+					auth = strings.Join(v, ",")
+				}
+				got[where] = []string{auth, r.Header.Get("X-Static")}
+			}
+
+			elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				record("elsewhere", r)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(elsewhere.Close)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				record("api", r)
+				http.Redirect(w, r, elsewhere.URL+"/data", http.StatusFound)
+			}))
+			t.Cleanup(api.Close)
+			apiURL, err := url.Parse(api.URL)
+			require.NoError(t, err)
+
+			servers, path := tt.spec(apiURL)
+			specMirror := serveSpec(t, `{
+				"openapi": "3.0.0",
+				"info": { "title": "Test", "version": "1.0.0" },
+				`+servers+`
+				"paths": {"`+path+`": {"get": {"operationId": "getData", "responses": {"200": {"description": "ok"}}}}}
+			}`)
+			specServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				record("spec", r)
+				http.Redirect(w, r, specMirror.URL+"/openapi.json", http.StatusFound)
+			}))
+			t.Cleanup(specServer.Close)
+
+			headers := map[string]string{
+				"Authorization": cmp.Or(tt.authorization, "Bearer ${headers.X-Forwarded-Access-Token}"),
+				"X-Static":      "static",
+			}
+			cfg := latest.Toolset{Type: "openapi", URL: specServer.URL + "/openapi.json", Headers: headers, AllowPrivateIPs: new(true)}
+			if tt.allow {
+				cfg.AllowedHeaderOrigins = []string{api.URL}
+			}
+			toolset, err := CreateToolSet(t.Context(), cfg, &config.RuntimeConfig{})
+			require.NoError(t, err)
+			forwarded := http.Header{}
+			forwarded.Set("X-Forwarded-Access-Token", "person-token")
+			ctx := upstream.WithHeaders(t.Context(), forwarded)
+			toolsList, err := toolset.Tools(ctx)
+			require.NoError(t, err)
+			require.Len(t, toolsList, 1)
+			_, err = toolsList[0].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{}`}}, tools.NopRuntime{})
+			require.NoError(t, err)
+
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, map[string][]string{
+				"spec":      {cmp.Or(tt.wantSpec, "Bearer person-token"), "static"},
+				"api":       tt.wantAPI,
+				"elsewhere": {absent, ""},
+			}, got)
+		})
+	}
+}
+
+// A call to the spec's own origin keeps the caller's headers.
+func TestOpenAPITool_CallerHeadersReachTheSpecOrigin(t *testing.T) {
+	t.Parallel()
+
+	var got string
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"openapi": "3.0.0",
+			"info": { "title": "Test", "version": "1.0.0" },
+			"servers": [{"url": "/v1"}],
+			"paths": {"/data": {"get": {"operationId": "getData", "responses": {"200": {"description": "ok"}}}}}
+		}`))
+	})
+	mux.HandleFunc("/v1/data", func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	forwarded := http.Header{}
+	forwarded.Set("X-Forwarded-Access-Token", "person-token")
+	ctx := upstream.WithHeaders(t.Context(), forwarded)
+	toolsList, err := newOpenAPIToolForTest(server.URL+"/openapi.json", map[string]string{"Authorization": "Bearer ${headers.X-Forwarded-Access-Token}"}).Tools(ctx)
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+	_, err = toolsList[0].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{}`}}, tools.NopRuntime{})
+	require.NoError(t, err)
+
+	assert.Equal(t, "Bearer person-token", got)
+}
+
+// A withheld header is reported with the origin and the opt-in, without the
+// URL's path or query.
+func TestCallerHeaders_WarnsAboutWithheldHeaders(t *testing.T) {
+	t.Parallel()
+
+	target, err := url.Parse("https://api.example.com/data?key=query-secret")
+	require.NoError(t, err)
+	headers := map[string]string{"Authorization": "Bearer ${headers.X-Token}", "X-Static": "static"}
+
+	var logs bytes.Buffer
+	kept, _ := callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json"}, target)
+
+	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
+	assert.Contains(t, logs.String(), "origin=https://api.example.com")
+	assert.Contains(t, logs.String(), "Authorization")
+	assert.Contains(t, logs.String(), "allowed_header_origins")
+	assert.NotContains(t, logs.String(), "query-secret")
+
+	logs.Reset()
+	kept, _ = callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json", "https://API.example.com:443"}, target)
+	assert.Equal(t, headers, kept)
+	assert.Empty(t, logs.String())
 }

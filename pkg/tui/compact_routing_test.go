@@ -9,14 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
-	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/runtime"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
@@ -32,8 +27,6 @@ func (stubRuntime) CurrentAgentInfo(context.Context) runtime.CurrentAgentInfo {
 func (stubRuntime) CurrentAgentName(context.Context) string                 { return "root" }
 func (stubRuntime) SetCurrentAgent(context.Context, string) error           { return nil }
 func (stubRuntime) CurrentAgentTools(context.Context) ([]tools.Tool, error) { return nil, nil }
-func (stubRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus      { return nil }
-func (stubRuntime) RestartToolset(context.Context, string) error            { return nil }
 func (stubRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {
 }
 func (stubRuntime) EmitAgentInfo(context.Context, runtime.EventSink) {}
@@ -54,41 +47,15 @@ func (stubRuntime) ResumeElicitation(context.Context, tools.ElicitationAction, m
 func (stubRuntime) SessionStore() session.Store { return nil }
 func (stubRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (stubRuntime) PermissionsInfo() *runtime.PermissionsInfo      { return nil }
-func (stubRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet { return nil }
-
-func (stubRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
-
-func (stubRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo { return nil }
-
-func (stubRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
 
 func (stubRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
-func (stubRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
-func (stubRuntime) Steer(context.Context, runtime.QueuedMessage) error     { return nil }
-func (stubRuntime) FollowUp(context.Context, runtime.QueuedMessage) error  { return nil }
-func (stubRuntime) SetAgentModel(context.Context, string, string) error    { return nil }
-func (stubRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (stubRuntime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-func (stubRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
-func (stubRuntime) SupportsModelSwitching() bool                               { return false }
-func (stubRuntime) OnToolsChanged(func(runtime.Event))                         {}
-func (stubRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (stubRuntime) OnElicitationRequest(func(runtime.Event))                   {}
-func (stubRuntime) QueueStatus() runtime.QueueStatus                           { return runtime.QueueStatus{} }
-func (stubRuntime) TogglePause(context.Context) (bool, error)                  { return false, nil }
-func (stubRuntime) Close() error                                               { return nil }
+func (stubRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
+func (stubRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
+func (stubRuntime) OnBackgroundEvent(func(runtime.Event))                 {}
+func (stubRuntime) QueueStatus() runtime.QueueStatus                      { return runtime.QueueStatus{} }
+func (stubRuntime) Close() error                                          { return nil }
 
 var _ runtime.Runtime = stubRuntime{}
 
@@ -197,8 +164,4 @@ func TestHandleCompactSession_UnsupportedRuntimeNotifies(t *testing.T) {
 	require.True(t, ok, "expected a notification, got %T", msgs[0])
 	assert.Equal(t, notification.TypeError, note.Type)
 	assert.Contains(t, note.Text, "not supported")
-}
-
-func (stubRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }

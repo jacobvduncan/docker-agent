@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -28,15 +31,22 @@ var testResumePackageDir = func() string {
 	return wd
 }()
 
+var testResumeDirSeq atomic.Uint64
+
 func testResumeDataDir(t *testing.T) string {
 	t.Helper()
+	var dir string
 	if goruntime.GOOS == "linux" && testResumePackageDir != "" {
 		// cmd/root TestMain sets HOME to /tmp/..., which is world-writable (1777) on Linux;
-		// create temp dirs under the checkout directory (0755) and let t.TempDir clean up.
-		t.Setenv("TMPDIR", testResumePackageDir)
+		// create temp dirs under the checkout directory (0755) without mutating TMPDIR so
+		// callers can run with t.Parallel().
+		dir = filepath.Join(testResumePackageDir, fmt.Sprintf(".resume-test-%d-%d", os.Getpid(), testResumeDirSeq.Add(1)))
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	} else {
+		dir = t.TempDir()
+		require.NoError(t, os.Chmod(dir, 0o700))
 	}
-	dir := t.TempDir()
-	require.NoError(t, os.Chmod(dir, 0o700))
 	return dir
 }
 
@@ -108,6 +118,7 @@ func clearResumeAndWait(t *testing.T, r *resumeReporter) {
 }
 
 func TestResumeReporterOnlyUsesStoredSession(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, instStore, dir := newTestResumeReporter(t, t.Context(), &output)
 	store := session.NewInMemorySessionStore()
@@ -156,6 +167,7 @@ func TestResumeReporterOnlyUsesStoredSession(t *testing.T) {
 }
 
 func TestResumeReporterMultiTabOrderingActiveAndUnpersistedTabs(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, instStore, _ := newTestResumeReporter(t, t.Context(), &output)
 	store := session.NewInMemorySessionStore()
@@ -205,6 +217,7 @@ func TestResumeReporterMultiTabOrderingActiveAndUnpersistedTabs(t *testing.T) {
 }
 
 func TestResumeReporterFollowsSessionAndPersistence(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, instStore, _ := newTestResumeReporter(t, t.Context(), &output)
 	store := session.NewInMemorySessionStore()
@@ -232,6 +245,7 @@ func TestResumeReporterFollowsSessionAndPersistence(t *testing.T) {
 }
 
 func TestResumeTokenRemovedBeforeStartup(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("RESUME_CHILD_TEST") == "1" {
 		err := Execute(t.Context(), nil, &bytes.Buffer{}, &bytes.Buffer{}, "version")
 		if err != nil || os.Getenv("OSC7577_TOKEN") != "" {
@@ -256,6 +270,7 @@ func TestResumeTokenRemovedBeforeStartup(t *testing.T) {
 }
 
 func TestSameResumeDirectory(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	assert.True(t, sameResumeDirectory(dir, dir))
 	assert.False(t, sameResumeDirectory(dir, t.TempDir()))
@@ -268,6 +283,7 @@ func TestSameResumeDirectory(t *testing.T) {
 }
 
 func TestResumeEnvironmentChangesTarget(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{envModelsGateway, cagentEnvModelsGateway, envDefaultModel, cagentEnvDefaultModel} {
 		t.Run(name, func(t *testing.T) {
 			f := &runExecFlags{}
@@ -281,6 +297,7 @@ func TestResumeEnvironmentChangesTarget(t *testing.T) {
 }
 
 func TestResumeReporterClearsWhenWorkspacePolicyAppears(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, _, dir := newTestResumeReporter(t, t.Context(), &output)
 	store := session.NewInMemorySessionStore()
@@ -298,6 +315,7 @@ func TestResumeReporterClearsWhenWorkspacePolicyAppears(t *testing.T) {
 }
 
 func TestResumeReporterRejectsUnusableWorkspace(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		dir  string
@@ -335,6 +353,7 @@ func (s cancelLookupStore) ResumeMetadata(ctx context.Context, _ string) (*sessi
 }
 
 func TestResumeReporterPreservesReportOnCanceledLookup(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var output bytes.Buffer
@@ -362,6 +381,7 @@ func TestResumeReporterPreservesReportOnCanceledLookup(t *testing.T) {
 }
 
 func TestResumeReporterCanonicalizesSymlinkWorkspace(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, _, _ := newTestResumeReporter(t, t.Context(), &output)
 	first, second := t.TempDir(), t.TempDir()
@@ -402,6 +422,7 @@ func (s *countingLookupStore) ResumeMetadata(ctx context.Context, id string) (*s
 }
 
 func TestResumeReporterThrottlesFailedChecks(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, _, dir := newTestResumeReporter(t, t.Context(), &output)
 	store := &countingLookupStore{Store: session.NewInMemorySessionStore()}
@@ -417,6 +438,7 @@ func TestResumeReporterThrottlesFailedChecks(t *testing.T) {
 }
 
 func TestResumeReporterPinsWorkspaceAcrossTabSwitches(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, _, _ := newTestResumeReporter(t, t.Context(), &output)
 	first, second, other := t.TempDir(), t.TempDir(), t.TempDir()
@@ -443,6 +465,7 @@ func TestResumeReporterPinsWorkspaceAcrossTabSwitches(t *testing.T) {
 }
 
 func TestResumeCommandFlags(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	for _, tc := range []struct {
 		args []string
@@ -497,6 +520,7 @@ func TestBuildResumeCommandPreservesExplicitDataDirOnly(t *testing.T) {
 }
 
 func TestResumeOutputAndInstanceFileContainNoSecrets(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	r, _, dir := newTestResumeReporter(t, t.Context(), &output)
 	r.token = "super-secret-osc7577-token-value"
@@ -535,6 +559,7 @@ func (s *blockedMetadataStore) ResumeMetadata(ctx context.Context, id string) (*
 }
 
 func TestResumeLookupDoesNotBlockAndIgnoresStaleResult(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
 	store := session.NewInMemorySessionStore()
@@ -565,6 +590,7 @@ func TestResumeLookupDoesNotBlockAndIgnoresStaleResult(t *testing.T) {
 }
 
 func TestResumeQueuedForceSurvivesRepeatedUpdates(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	r, _, dir := newTestResumeReporter(t, t.Context(), &out)
 	store := session.NewInMemorySessionStore()
@@ -668,6 +694,7 @@ func (w *blockingResumeWriter) String() string {
 }
 
 func TestResumeReporterUpdateDoesNotBlockOnSlowIO(t *testing.T) {
+	t.Parallel()
 	var unused bytes.Buffer
 	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
 	writer := &blockingResumeWriter{started: make(chan struct{}), release: make(chan struct{})}
@@ -712,6 +739,7 @@ func TestResumeReporterUpdateDoesNotBlockOnSlowIO(t *testing.T) {
 }
 
 func TestResumedReporterClearsInheritedStateBeforeFirstLookup(t *testing.T) {
+	t.Parallel()
 	saveInherited := func(t *testing.T, r *resumeReporter, instStore *programresume.InstanceStore, dir, sessID string) {
 		t.Helper()
 		canon, err := filepath.EvalSymlinks(dir)
@@ -767,6 +795,7 @@ func TestResumedReporterClearsInheritedStateBeforeFirstLookup(t *testing.T) {
 }
 
 func TestResumeReporterRetriesThrottledSnapshotAfterIdle(t *testing.T) {
+	t.Parallel()
 	var out blockingResumeWriter
 	out.release = make(chan struct{})
 	close(out.release)
@@ -796,6 +825,7 @@ func TestResumeReporterRetriesThrottledSnapshotAfterIdle(t *testing.T) {
 }
 
 func TestResumeReporterClearDoesNotBlockOnWedgedWriterAndFinalizesWithinTimeout(t *testing.T) {
+	t.Parallel()
 	var unused bytes.Buffer
 	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
 	r.closeTimeout = 30 * time.Millisecond
@@ -848,6 +878,7 @@ func TestResumeReporterClearDoesNotBlockOnWedgedWriterAndFinalizesWithinTimeout(
 }
 
 func TestIsResumeInstanceInvocation(t *testing.T) {
+	t.Parallel()
 	assert.True(t, isResumeInstanceInvocation([]string{"run", "--resume-instance", "0123456789abcdef0123456789abcdef"}))
 	assert.True(t, isResumeInstanceInvocation([]string{"--data-dir", "/tmp/d", "run", "--resume-instance=0123456789abcdef0123456789abcdef"}))
 	assert.False(t, isResumeInstanceInvocation([]string{"run", "./agent.yaml"}))
@@ -855,6 +886,7 @@ func TestIsResumeInstanceInvocation(t *testing.T) {
 }
 
 func TestOpenStoreCreatesMissingDataAndConfigDirs(t *testing.T) {
+	t.Parallel()
 	parent := testResumeDataDir(t)
 	missingDataDir := filepath.Join(parent, "nested", "data")
 	missingConfigDir := filepath.Join(parent, "nested", "config")
@@ -869,6 +901,7 @@ func TestOpenStoreCreatesMissingDataAndConfigDirs(t *testing.T) {
 }
 
 func TestOpenStoreRejectsUnusableConfigDir(t *testing.T) {
+	t.Parallel()
 	if !resumeInstanceStoreSupported {
 		t.Skip("instance store unsupported on this build/platform")
 	}
@@ -886,46 +919,43 @@ func TestOpenStoreRejectsUnusableConfigDir(t *testing.T) {
 	require.Error(t, r.openStore())
 }
 
-func TestResumeReporterRefreshesInstanceFileBeforePrune(t *testing.T) {
-	var unused bytes.Buffer
-	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
-	var out blockingResumeWriter
-	out.release = make(chan struct{})
-	close(out.release)
-	out.started = make(chan struct{})
-	r.out = &out
-	r.refreshInterval = 30 * time.Millisecond
-
-	store := session.NewInMemorySessionStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	sess := session.New(session.WithWorkingDir(dir))
-	require.NoError(t, store.AddSession(t.Context(), sess))
-
-	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
-	instancePath := filepath.Join(dir, "resume-instances", r.instanceID+".json")
-	old := time.Now().Add(-programresume.StaleInstanceMaxAge - time.Hour)
+// Filesystem timestamps use the wall clock, so capture now outside synctest.
+func requireIdleRefresh(t *testing.T, r *resumeReporter, now time.Time) {
+	t.Helper()
+	instancePath := filepath.Join(r.dataDir, "resume-instances", r.instanceID+".json")
+	old := now.Add(-programresume.StaleInstanceMaxAge - time.Hour)
 	require.NoError(t, os.Chtimes(instancePath, old, old))
-
-	// Idle periodic refresh updates mtime so another process's Prune does not delete it,
-	// without re-emitting redundant OSC sequences.
-	require.Eventually(t, func() bool {
-		info, err := os.Stat(instancePath)
-		return err == nil && time.Since(info.ModTime()) < time.Minute
-	}, time.Second, 5*time.Millisecond)
-	instStore.Prune(time.Now(), programresume.StaleInstanceMaxAge, "other")
-	_, err := instStore.Load(r.instanceID)
+	synctest.Sleep(defaultResumeRefresh)
+	r.store.Prune(now, programresume.StaleInstanceMaxAge, "other")
+	_, err := r.store.Load(r.instanceID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+}
 
-	// If the instance file was deleted externally while cached state is unchanged,
-	// the next unthrottled update recreates it instead of skipping Save.
-	require.NoError(t, instStore.Delete(r.instanceID))
-	r.mu.Lock()
-	r.lastCheck = time.Time{}
-	r.mu.Unlock()
-	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
-	_, err = instStore.Load(r.instanceID)
-	require.NoError(t, err)
+func TestResumeReporterRefreshesInstanceFileBeforePrune(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
+		store := session.NewInMemorySessionStore()
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		sess := session.New(session.WithWorkingDir(dir))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		snapshot := singleTabSnapshot(store, sess, false)
+		r.update(snapshot)
+		synctest.Wait()
+		requireIdleRefresh(t, r, now)
+		assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+
+		// An ordinary update must recreate the file before the next refresh.
+		require.NoError(t, instStore.Delete(r.instanceID))
+		synctest.Sleep(defaultResumeThrottle)
+		r.update(snapshot)
+		synctest.Wait()
+		_, err := instStore.Load(r.instanceID)
+		require.NoError(t, err)
+	})
 }
 
 type blockingFirstLookupStore struct {
@@ -947,6 +977,7 @@ func (s *blockingFirstLookupStore) ResumeMetadata(ctx context.Context, id string
 }
 
 func TestResumeReporterCoalescesSameKeyUpdateDuringInFlightLookup(t *testing.T) {
+	t.Parallel()
 	var out blockingResumeWriter
 	out.release = make(chan struct{})
 	close(out.release)
@@ -988,54 +1019,36 @@ func TestResumeReporterCoalescesSameKeyUpdateDuringInFlightLookup(t *testing.T) 
 }
 
 func TestResumeReporterRearmsRefreshWhenUnchangedSnapshotBumpsGeneration(t *testing.T) {
-	var unused bytes.Buffer
-	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
-	var out blockingResumeWriter
-	out.release = make(chan struct{})
-	close(out.release)
-	out.started = make(chan struct{})
-	r.out = &out
-	r.refreshInterval = 10 * time.Second
+	t.Parallel()
+	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r, _, dir := newTestResumeReporter(t, t.Context(), &out)
+		store := session.NewInMemorySessionStore()
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		persisted := session.New(session.WithWorkingDir(dir))
+		require.NoError(t, store.AddSession(t.Context(), persisted))
 
-	store := session.NewInMemorySessionStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	persisted := session.New(session.WithWorkingDir(dir))
-	require.NoError(t, store.AddSession(t.Context(), persisted))
+		snapshot := singleTabSnapshot(store, persisted, false)
+		r.update(snapshot)
+		synctest.Wait()
 
-	updateResumeAndWait(t, r, singleTabSnapshot(store, persisted, false))
+		// An unpersisted background tab changes the generation but not the saved JSON.
+		unpersisted := session.New(session.WithWorkingDir(dir))
+		twoTabs := snapshot
+		twoTabs.Tabs = append(twoTabs.Tabs, tui.ProgramResumeTab{SessionID: unpersisted.ID, WorkingDir: dir, Safety: unpersisted.GetSafetyPolicy(), Store: store})
+		r.update(twoTabs)
+		synctest.Wait()
+		r.update(snapshot)
+		synctest.Wait()
 
-	// Open and close an unpersisted background tab so generation advances while saved JSON stays identical.
-	unpersisted := session.New(session.WithWorkingDir(dir))
-	twoTabs := tui.ProgramResumeSnapshot{
-		Tabs: []tui.ProgramResumeTab{
-			{SessionID: persisted.ID, WorkingDir: dir, Safety: persisted.GetSafetyPolicy(), Store: store},
-			{SessionID: unpersisted.ID, WorkingDir: dir, Safety: unpersisted.GetSafetyPolicy(), Store: store},
-		},
-		ActiveIndex: 0,
-	}
-	updateResumeAndWait(t, r, twoTabs)
-
-	instancePath := filepath.Join(dir, "resume-instances", r.instanceID+".json")
-	old := time.Now().Add(-programresume.StaleInstanceMaxAge - time.Hour)
-	require.NoError(t, os.Chtimes(instancePath, old, old))
-
-	r.mu.Lock()
-	r.refreshInterval = 50 * time.Millisecond
-	r.lastSavedAt = time.Now()
-	r.lastCheck = time.Time{}
-	r.mu.Unlock()
-	updateResumeAndWait(t, r, singleTabSnapshot(store, persisted, false))
-
-	require.Eventually(t, func() bool {
-		info, err := os.Stat(instancePath)
-		return err == nil && time.Since(info.ModTime()) < time.Minute
-	}, 2*time.Second, 5*time.Millisecond)
-	_, err := instStore.Load(r.instanceID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+		requireIdleRefresh(t, r, now)
+		assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+	})
 }
 
 func TestResumeReporterClearDeletesInstanceDuringWedgedReportBeforeForcedExit(t *testing.T) {
+	t.Parallel()
 	var unused bytes.Buffer
 	r, _, dir := newTestResumeReporter(t, t.Context(), &unused)
 	r.closeTimeout = 30 * time.Millisecond

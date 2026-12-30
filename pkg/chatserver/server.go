@@ -37,15 +37,14 @@ import (
 	"github.com/openai/openai-go/v3"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 )
 
 // Options configures the chat completions server. Future improvements
@@ -118,31 +117,12 @@ const (
 func Run(ctx context.Context, agentFilename string, opts Options, ln net.Listener) error {
 	slog.DebugContext(ctx, "Starting chat completions server", "agent", agentFilename, "addr", ln.Addr())
 
-	t, err := loadTeam(ctx, agentFilename, opts.RunConfig)
+	loaded, err := serveteam.Load(ctx, agentFilename, opts.AgentName, opts.RunConfig, opts.CLISafety, opts.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	policy, err := newAgentPolicy(t, opts.AgentName)
-	if err != nil {
-		return err
-	}
-	selectedAgent, err := t.AgentOrDefault(opts.AgentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(opts.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if opts.OnSafetyPolicy != nil {
-		opts.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
+	policy := newAgentPolicy(loaded.Team.AgentNames(), loaded.AgentName, opts.AgentName != "")
 
 	// Clients are remote, but tools run against the server's own local
 	// workspace; capture it once so per-request sessions don't depend on a
@@ -156,24 +136,25 @@ func Run(ctx context.Context, agentFilename string, opts Options, ln net.Listene
 		return err
 	}
 
+	handler := newRouter(&server{
+		policy:            policy,
+		safety:            loaded.Safety.Policy,
+		conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
+		conversationLocks: newConversationLockSet(),
+		runtimes:          newRuntimePool(ctx, loaded.Team, opts.MaxIdleRuntimes),
+		workingDir:        workingDir,
+	}, opts)
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.IP.IsLoopback() && opts.APIKey == "" {
+		handler = httpsec.LoopbackHost(handler)
+	}
+
 	// Wrap with otelhttp so incoming /v1/chat/completions requests
 	// (including SSE streams) extract the caller's trace context.
 	// otelhttp ends the span when the response body is closed, so
 	// SSE streaming responses get a span that covers the full
 	// stream duration.
-	handler := otelhttp.NewHandler(
-		newRouter(&server{
-			policy:            policy,
-			safety:            resolvedSafety.Policy,
-			conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
-			conversationLocks: newConversationLockSet(),
-			runtimes:          newRuntimePool(ctx, t, opts.MaxIdleRuntimes),
-			workingDir:        workingDir,
-		}, opts),
-		"chatserver",
-	)
 	httpServer := &http.Server{
-		Handler:           handler,
+		Handler:           otelhttp.NewHandler(handler, "chatserver"),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	return serve(ctx, httpServer, ln)
@@ -184,19 +165,6 @@ func conversationTTL(opts Options) time.Duration {
 		return opts.ConversationTTL
 	}
 	return defaultConversationTTL
-}
-
-// loadTeam resolves and loads the team referenced by agentFilename.
-func loadTeam(ctx context.Context, agentFilename string, runConfig *config.RuntimeConfig) (*team.Team, error) {
-	src, err := sources.Resolve(agentFilename, nil)
-	if err != nil {
-		return nil, err
-	}
-	t, err := teamloader.Load(ctx, src, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load agents: %w", err)
-	}
-	return t, nil
 }
 
 // serve runs httpServer on ln until ctx is cancelled, then triggers a
@@ -368,33 +336,44 @@ func (s *server) handleChatCompletions(c echo.Context) error {
 	if !s.conversationLocks.tryAcquire(conversationID) {
 		return writeError(c, http.StatusConflict, "another request is already in flight for this conversation id")
 	}
-	agentName := s.policy.pick(req.Model)
-	var rt runtimeRunner
-	runFinished := false
-	release := sync.OnceFunc(func() {
-		// A panic before the run drains must not recycle an active runtime.
-		if runFinished {
-			s.runtimes.Put(agentName, rt)
-		}
-		s.conversationLocks.release(conversationID)
-	})
-	defer release()
+	unlock := sync.OnceFunc(func() { s.conversationLocks.release(conversationID) })
+	defer unlock()
 
 	sess, err := s.resolveSession(conversationID, req.Messages)
 	if err != nil {
-		release()
+		unlock()
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
 
-	rt, err = s.runtimes.Get(agentName)
+	agentName := s.policy.pick(req.Model)
+	rt, err := s.runtimes.Get(agentName)
 	if err != nil {
-		release()
+		unlock()
 		return writeError(c, http.StatusInternalServerError, fmt.Sprintf("failed to acquire runtime: %v", err))
 	}
+	var releaseSession func()
+	if !s.conversations.enabled(conversationID) {
+		store := rt.SessionStore()
+		ctx := c.Request().Context()
+		runCtx, done := sessioncleanup.WithCleanup(ctx, func() {
+			cleanupCtx := context.WithValue(context.WithoutCancel(ctx), sessioncleanup.CompletedTreeKey{}, sess)
+			if err := store.DeleteSession(cleanupCtx, sess.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
+				slog.WarnContext(ctx, "Failed to release stateless chat session", "session_id", sess.ID, "error", err)
+			}
+		})
+		c.SetRequest(c.Request().WithContext(runCtx))
+		releaseSession = done
+	}
 	finish := func(runErr error) {
-		runFinished = true
-		s.commitConversation(conversationID, sess, runErr)
-		release()
+		// Only a drained run can return its runtime to the pool.
+		defer unlock()
+		defer s.runtimes.Put(agentName, rt)
+
+		if releaseSession != nil {
+			releaseSession()
+		} else {
+			s.commitConversation(conversationID, sess, runErr)
+		}
 	}
 
 	// Echo back the requested model verbatim when set, so clients matching
@@ -462,18 +441,27 @@ func (s *server) commitConversation(id string, sess *session.Session, runErr err
 	s.conversations.Put(id, sess)
 }
 
+func completionFinishReason(reason chat.FinishReason) string {
+	if reason == chat.FinishReasonLength {
+		return "length"
+	}
+	return "stop"
+}
+
 // chatCompletion runs the agent to completion and replies with one
 // non-streaming OpenAI ChatCompletion object. Response fields are captured
 // before finish commits the run and releases its runtime and conversation.
 // Transport errors do not roll back a successful run.
 func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.Session, model string, finish func(error)) {
+	start := sess.ItemCount()
 	var toolCalls []ToolCallReference
 	emit := agentEmit{
 		onToolCall: func(tc ToolCallReference) {
 			toolCalls = append(toolCalls, tc)
 		},
 	}
-	if err := runAgentLoop(c.Request().Context(), rt, sess, emit); err != nil {
+	reason, err := runAgentLoop(c.Request().Context(), rt, sess, emit)
+	if err != nil {
 		message := fmt.Sprintf("agent execution failed: %v", err)
 		finish(err)
 		_ = writeError(c, http.StatusInternalServerError, message)
@@ -489,10 +477,10 @@ func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.
 			Index: 0,
 			Message: ChatCompletionMessage{
 				Role:      "assistant",
-				Content:   sess.GetLastAssistantMessageContent(),
+				Content:   completionContent(sess.MessagesSnapshotFrom(start)),
 				ToolCalls: toolCalls,
 			},
-			FinishReason: "stop",
+			FinishReason: completionFinishReason(reason),
 		}},
 		Usage: sessionUsage(sess),
 	}
@@ -525,14 +513,14 @@ func (s *server) streamChatCompletion(c echo.Context, rt runtimeRunner, sess *se
 			stream.send(ChatCompletionStreamDelta{ToolCalls: []ToolCallReference{tc}}, "")
 		},
 	}
-	runErr := runAgentLoop(c.Request().Context(), rt, sess, emit)
+	reason, runErr := runAgentLoop(c.Request().Context(), rt, sess, emit)
 	var usage *ChatCompletionUsage
 	if includeUsage {
 		usage = sessionUsage(sess)
 	}
 	finish(runErr)
 
-	finishReason := "stop"
+	finishReason := completionFinishReason(reason)
 	if runErr != nil {
 		stream.sendError(runErr)
 		finishReason = "error"

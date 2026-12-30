@@ -15,16 +15,11 @@ import (
 	"gotest.tools/v3/assert"
 
 	"github.com/docker/docker-agent/pkg/config/types"
-	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/jscommands"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 )
 
 func TestMain(m *testing.M) {
@@ -80,9 +75,6 @@ func (m *mockRuntime) SetCurrentAgent(context.Context, string) error { return ni
 
 func (m *mockRuntime) CurrentAgentTools(context.Context) ([]tools.Tool, error) { return nil, nil }
 
-func (m *mockRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus { return nil }
-
-func (m *mockRuntime) RestartToolset(context.Context, string) error                         { return nil }
 func (m *mockRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {}
 func (m *mockRuntime) EmitAgentInfo(context.Context, runtime.EventSink)                     {}
 func (m *mockRuntime) ResetStartupInfo()                                                    {}
@@ -100,25 +92,8 @@ func (m *mockRuntime) ResumeElicitation(_ context.Context, action tools.Elicitat
 
 func (m *mockRuntime) SessionStore() session.Store                                            { return nil }
 func (m *mockRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {}
-func (m *mockRuntime) PermissionsInfo() *runtime.PermissionsInfo                              { return nil }
-
-func (m *mockRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet { return nil }
-
-func (m *mockRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
-
-func (m *mockRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return nil
-}
-
-func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
 
 func (m *mockRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error { return nil }
-
-func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
 
 func (m *mockRuntime) Close() error { return nil }
 
@@ -128,24 +103,7 @@ func (m *mockRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { r
 
 func (m *mockRuntime) QueueStatus() runtime.QueueStatus { return runtime.QueueStatus{} }
 
-func (m *mockRuntime) TogglePause(context.Context) (bool, error) { return false, nil }
-
-func (m *mockRuntime) SetAgentModel(context.Context, string, string) error { return nil }
-
-func (m *mockRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (m *mockRuntime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (m *mockRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
-
-func (m *mockRuntime) SupportsModelSwitching() bool                                          { return false }
-func (m *mockRuntime) OnToolsChanged(func(runtime.Event))                                    {}
 func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                                 {}
-func (m *mockRuntime) OnElicitationRequest(func(runtime.Event))                              {}
 func (m *mockRuntime) RegenerateTitle(context.Context, *session.Session, chan runtime.Event) {}
 
 func (m *mockRuntime) Resume(_ context.Context, req runtime.ResumeRequest) {
@@ -658,8 +616,4 @@ func TestNonOAuthElicitationDeclinedAndStreamDrained(t *testing.T) {
 		assert.Check(t, strings.Contains(buf.String(), "Continuing without deployment."),
 			"the assistant response must still be printed: %q", buf.String())
 	})
-}
-
-func (m *mockRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }

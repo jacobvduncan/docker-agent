@@ -2,10 +2,12 @@ package leantui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,33 +17,34 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
+	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
+	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 type cycleThinkingRuntime struct {
-	supports   bool
-	level      effort.Level
-	err        error
-	cycleCalls int
-	setCalls   int
-	setLevel   effort.Level
-	runCalls   int
-	followUps  []runtime.QueuedMessage
-	steered    []runtime.QueuedMessage
-	steerErr   error
-	models     []modelcatalog.ModelChoice
-	modelRef   string
-	modelErr   error
-	store      session.Store
+	supports       bool
+	level          effort.Level
+	err            error
+	cycleCalls     int
+	setCalls       int
+	setLevel       effort.Level
+	sawNonBlocking bool
+	runCalls       int
+	followUps      []runtime.QueuedMessage
+	steered        []runtime.QueuedMessage
+	steerErr       error
+	models         []modelcatalog.ModelChoice
+	modelRef       string
+	modelErr       error
+	store          session.Store
 }
 
 func (r *cycleThinkingRuntime) CurrentAgentInfo(context.Context) runtime.CurrentAgentInfo {
@@ -52,8 +55,7 @@ func (r *cycleThinkingRuntime) SetCurrentAgent(context.Context, string) error { 
 func (r *cycleThinkingRuntime) CurrentAgentTools(context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
-func (r *cycleThinkingRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus { return nil }
-func (r *cycleThinkingRuntime) RestartToolset(context.Context, string) error       { return nil }
+
 func (r *cycleThinkingRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {
 }
 
@@ -78,29 +80,11 @@ func (r *cycleThinkingRuntime) ResumeElicitation(context.Context, tools.Elicitat
 func (r *cycleThinkingRuntime) SessionStore() session.Store { return r.store }
 func (r *cycleThinkingRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (r *cycleThinkingRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (r *cycleThinkingRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (r *cycleThinkingRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
-
-func (r *cycleThinkingRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return nil
-}
-
-func (r *cycleThinkingRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
 
 func (r *cycleThinkingRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
 	sess.Title = title
 	return nil
 }
-
-func (r *cycleThinkingRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
 
 func (r *cycleThinkingRuntime) Close() error { return nil }
 func (r *cycleThinkingRuntime) Stop()        {}
@@ -138,16 +122,13 @@ func (r *cycleThinkingRuntime) CancelFollowUp(_ context.Context, id string) bool
 }
 func (r *cycleThinkingRuntime) QueueStatus() runtime.QueueStatus { return runtime.QueueStatus{} }
 
-func (r *cycleThinkingRuntime) TogglePause(context.Context) (bool, error) {
-	return false, nil
-}
-
 func (r *cycleThinkingRuntime) SetAgentModel(_ context.Context, _, modelRef string) error {
 	r.modelRef = modelRef
 	return r.modelErr
 }
 
-func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
+func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(ctx context.Context, _ string) (effort.Level, error) {
+	r.sawNonBlocking = harness.NonBlockingDiscovery(ctx)
 	r.cycleCalls++
 	if r.err != nil {
 		return "", r.err
@@ -155,7 +136,8 @@ func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(context.Context, string) 
 	return r.level, nil
 }
 
-func (r *cycleThinkingRuntime) SetAgentThinkingLevel(_ context.Context, _ string, level effort.Level) (effort.Level, error) {
+func (r *cycleThinkingRuntime) SetAgentThinkingLevel(ctx context.Context, _ string, level effort.Level) (effort.Level, error) {
+	r.sawNonBlocking = harness.NonBlockingDiscovery(ctx)
 	r.setCalls++
 	if r.err != nil {
 		return "", r.err
@@ -167,10 +149,8 @@ func (r *cycleThinkingRuntime) SetAgentThinkingLevel(_ context.Context, _ string
 func (r *cycleThinkingRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice {
 	return r.models
 }
-func (r *cycleThinkingRuntime) SupportsModelSwitching() bool             { return r.supports }
-func (r *cycleThinkingRuntime) OnToolsChanged(func(runtime.Event))       {}
-func (r *cycleThinkingRuntime) OnBackgroundEvent(func(runtime.Event))    {}
-func (r *cycleThinkingRuntime) OnElicitationRequest(func(runtime.Event)) {}
+func (r *cycleThinkingRuntime) SupportsModelSwitching() bool          { return r.supports }
+func (r *cycleThinkingRuntime) OnBackgroundEvent(func(runtime.Event)) {}
 
 var _ runtime.Runtime = (*cycleThinkingRuntime)(nil)
 
@@ -183,6 +163,76 @@ func TestFirstMessageBangCommandRunsLocally(t *testing.T) {
 
 	requireBangCommandOutput(t, m.app, "echo bang", "bang")
 	assert.Zero(t, rt.runCalls)
+}
+
+func TestStartupLoginDiscardsQueuedTasks(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(100)
+	m.app = app.New(t.Context(), rt, session.New())
+	first := " /login chatgpt "
+	m.dispatchStartupMessages(t.Context(), &first, "unused-attachment.txt", []string{"first task", "second task"})
+
+	assert.Empty(t, m.queue)
+	assert.Empty(t, m.pendingUsers)
+	assert.False(t, m.finishBusy(t.Context()))
+	assert.Zero(t, rt.runCalls)
+	transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "/login is not available in lean mode")
+	assert.Contains(t, transcript, "Skipped 2 queued startup")
+}
+
+func TestFirstLoginPromptIsHandledLocally(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(100)
+	m.app = app.New(t.Context(), rt, session.New())
+
+	m.sendFirstMessage(t.Context(), "/login chatgpt", "unused-attachment.txt")
+
+	assert.Zero(t, rt.runCalls)
+	assert.False(t, m.busy)
+	transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "/login is not available in lean mode")
+}
+
+func TestRosterOnlyTeamInfoPreservesActiveAgent(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, session.New())
+	m.sessionState = service.NewSessionState(session.New())
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{
+		{Name: "root", Model: "gpt-5"},
+		{Name: "specialist", Model: "gemini-4-hydrogen-high"},
+	}, "specialist"))
+	assert.Equal(t, "specialist", m.status.Agent)
+	assert.Equal(t, "specialist", m.sessionState.CurrentAgentName())
+	assert.Empty(t, m.status.Thinking)
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{
+		{Name: "root", Model: "gpt-5"},
+		{Name: "specialist", Model: "gemini-4-hydrogen-high", Thinking: "high"},
+	}, ""))
+	assert.Equal(t, "specialist", m.status.Agent)
+	assert.Equal(t, "specialist", m.sessionState.CurrentAgentName())
+	assert.Equal(t, "high", m.status.Thinking)
+}
+
+func TestEffortActionsUseNonBlockingAndHandlePending(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{supports: true, err: harness.ErrDiscoveryPending}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+
+	m.handleCycleThinkingLevel(t.Context())
+	assert.True(t, rt.sawNonBlocking)
+	assert.Equal(t, 1, rt.cycleCalls)
+
+	rt.sawNonBlocking = false
+	m.handleSetThinkingLevel(t.Context(), "high")
+	assert.True(t, rt.sawNonBlocking)
+	assert.Equal(t, 1, rt.setCalls)
 }
 
 func TestSubmitBangCommandRunsImmediatelyWhileBusy(t *testing.T) {
@@ -240,6 +290,24 @@ func TestBangCommandAppearsImmediatelyAndTracksOutput(t *testing.T) {
 	assert.Nil(t, m.screen.Transcript.Tool(commandID))
 	require.Equal(t, 1, m.screen.Transcript.BlockCount())
 	assert.Contains(t, strings.Join(m.screen.Transcript.BlockLines(0, 80), "\n"), "firstsecond")
+}
+
+func TestReadOnlySessionRejectsStartupMessages(t *testing.T) {
+	t.Parallel()
+
+	for _, first := range []string{"!echo hi", "first task", ""} {
+		rt := &cycleThinkingRuntime{}
+		m := bareModel(80)
+		sess := session.New()
+		m.app = app.New(t.Context(), rt, sess, app.WithReadOnly())
+		m.dispatchStartupMessages(t.Context(), &first, "attachment.txt", []string{"second task", "third task"})
+		require.False(t, m.busy)
+		assert.Empty(t, m.queue)
+		assert.Empty(t, m.pendingUsers)
+		assert.Empty(t, sess.OwnMessages())
+		transcript := strings.Join(m.screen.Transcript.Lines(80, 0, false, m.sessionState, nil), "\n")
+		assert.Contains(t, transcript, "This session is read-only.")
+	}
 }
 
 func TestSubmitBangCommandHonorsReadOnlySession(t *testing.T) {
@@ -349,6 +417,47 @@ func TestLoadSessionTranscriptRestoresToolCalls(t *testing.T) {
 	assert.Contains(t, transcript, "pkg/leantui")
 	assert.Contains(t, transcript, "update.go")
 	assert.Zero(t, m.screen.Transcript.ToolCount())
+}
+
+func TestLoadSessionTranscriptRespectsMessageLimit(t *testing.T) {
+	setupLeanSettingsTest(t)
+
+	sess := session.New()
+	for i := 1; i <= 5; i++ {
+		sess.AddMessage(session.UserMessage(fmt.Sprintf("msg-%d", i)))
+	}
+
+	// Configured limit of 2 loads only the last 2 messages with an omission notice.
+	require.NoError(t, (&userconfig.Config{
+		Settings: &userconfig.Settings{LeanSessionMessages: new(2)},
+	}).Save())
+
+	m := bareModel(80)
+	m.sessionState = service.NewSessionState(sess)
+	m.loadSessionTranscript(sess)
+
+	transcript := strings.Join(m.screen.Transcript.Lines(80, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "Showing last 2 of 5 messages (3 earlier omitted).")
+	assert.NotContains(t, transcript, "msg-1")
+	assert.NotContains(t, transcript, "msg-2")
+	assert.NotContains(t, transcript, "msg-3")
+	assert.Contains(t, transcript, "msg-4")
+	assert.Contains(t, transcript, "msg-5")
+
+	// Setting 0 loads all messages without an omission notice.
+	require.NoError(t, (&userconfig.Config{
+		Settings: &userconfig.Settings{LeanSessionMessages: new(0)},
+	}).Save())
+
+	mAll := bareModel(80)
+	mAll.sessionState = service.NewSessionState(sess)
+	mAll.loadSessionTranscript(sess)
+
+	transcriptAll := strings.Join(mAll.screen.Transcript.Lines(80, 0, false, mAll.sessionState, nil), "\n")
+	assert.NotContains(t, transcriptAll, "earlier omitted")
+	for i := 1; i <= 5; i++ {
+		assert.Contains(t, transcriptAll, fmt.Sprintf("msg-%d", i))
+	}
 }
 
 func TestSessionsCommandReportsNoSessionsInCurrentDirectory(t *testing.T) {
@@ -712,6 +821,44 @@ func TestAltEnterWhileBusyQueuesRuntimeFollowUp(t *testing.T) {
 	assert.True(t, m.screen.Editor.IsEmpty())
 }
 
+func TestInjectedRecallKeepsProvenance(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		m := bareModel(24)
+		m.app = app.New(t.Context(), &cycleThinkingRuntime{}, sess)
+		m.sessionState = service.NewSessionState(sess)
+		m.busy = true
+
+		m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+		require.Len(t, m.queue, 1)
+		assert.True(t, m.queue[0].Recall)
+
+		require.True(t, m.finishBusy(t.Context()))
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
+func TestBusyRecallKeepsProvenanceInRuntimeQueues(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+	m.busy = true
+
+	m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true, BypassQueue: true})
+	m.dispatchUserMessage(runtime.WithRecall(t.Context(), true), "job queued", "job queued", busySubmitFollowUp)
+
+	require.Len(t, rt.steered, 1)
+	assert.True(t, rt.steered[0].Recall)
+	require.Len(t, rt.followUps, 1)
+	assert.True(t, rt.followUps[0].Recall)
+}
+
 func TestOptionUpCancelsPendingSteerAndRestoresEditor(t *testing.T) {
 	t.Parallel()
 	rt := &cycleThinkingRuntime{}
@@ -769,6 +916,49 @@ func TestOptionUpCancelsAllPendingMessagesAndConcatenatesThem(t *testing.T) {
 	assert.True(t, m.busy)
 }
 
+func TestOptionUpRestoresLocallyQueuedMessages(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("next task")
+	m.handleEnter(t.Context())
+	m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+	require.Len(t, m.queue, 2)
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "next task", m.screen.Editor.Text())
+	require.Len(t, m.queue, 1, "a message sent by a tool stays queued")
+	assert.Equal(t, "job finished", m.queue[0].Content)
+	assert.Equal(t, m.queue, m.pendingUsers)
+}
+
+func TestOptionUpRestoresQueuedMessageWithTheTextOfASentOne(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("same")
+	m.handleEnter(t.Context())
+	m.screen.Editor.SetText("same")
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltEnter})
+	m.screen.Editor.SetText("other")
+	m.handleEnter(t.Context())
+	// The runtime sends its own message, not the one with the same text that waits here.
+	rt.followUps = nil
+	m.handleEvent(t.Context(), runtime.UserMessage("same", "session", nil, 1))
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "same\nother", m.screen.Editor.Text())
+	assert.Empty(t, m.queue, "a restored message must not be sent too")
+	assert.Empty(t, m.pendingUsers)
+}
+
 func TestOptionUpRestoresOnlyMessagesStillCancelable(t *testing.T) {
 	t.Parallel()
 	rt := &cycleThinkingRuntime{}
@@ -819,7 +1009,7 @@ func TestSteeredUserEventConfirmsPendingAfterAssistant(t *testing.T) {
 	m := bareModel(24)
 	m.busy = true
 	m.screen.Transcript.AppendAssistant("assistant response")
-	m.addPendingUser("", "/change", "resolved steering prompt", ui.PendingUserSteer)
+	m.addPendingUser("steer", "/change", "resolved steering prompt", ui.PendingUserSteer)
 
 	m.handleEvent(t.Context(), runtime.UserMessage("resolved steering prompt\n", "session", nil, 1))
 
@@ -875,10 +1065,6 @@ func TestCopyCommandReportsMissingAssistantResponse(t *testing.T) {
 	assert.Contains(t, transcript, "No assistant response to copy.")
 }
 
-func (r *cycleThinkingRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
-}
-
 func TestSlashModelFallback(t *testing.T) {
 	t.Parallel()
 	for name, key := range map[string]ui.KeyType{"enter": ui.KeyEnter, "tab": ui.KeyTab} {
@@ -914,4 +1100,154 @@ func TestSlashModelFallbackDisabled(t *testing.T) {
 	m.refreshCommands(t.Context())
 
 	assert.False(t, m.screen.Autocomplete.Sync("/gpt"))
+}
+
+func TestLoginCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) {
+	t.Parallel()
+
+	for _, input := range []string{"/login", "/login chatgpt"} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+
+			m.submit(t.Context(), input, submitOptions{fromEditor: true, busyMode: busySubmitSteer})
+
+			assert.Zero(t, rt.runCalls, "lean TUI must handle /login locally instead of forwarding to the agent")
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, "/login is not available in lean mode")
+			assert.Contains(t, transcript, "docker agent setup")
+		})
+	}
+}
+
+type recordingRunRuntime struct {
+	*cycleThinkingRuntime
+
+	ran chan string
+}
+
+func (r *recordingRunRuntime) RunStream(_ context.Context, sess *session.Session) <-chan runtime.Event {
+	msgs := sess.GetAllMessages()
+	last := ""
+	if len(msgs) > 0 {
+		last = msgs[len(msgs)-1].Message.Content
+	}
+	r.ran <- last
+	ch := make(chan runtime.Event)
+	close(ch)
+	return ch
+}
+
+func TestLogoutCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		input      string
+		wantNotice string
+	}{
+		{input: "/login", wantNotice: "/login is not available in lean mode"},
+		{input: "/login chatgpt", wantNotice: "/login is not available in lean mode"},
+		{input: "/logout", wantNotice: "/logout is not available in lean mode"},
+		{input: "/logout chatgpt", wantNotice: "/logout is not available in lean mode"},
+	}
+
+	for _, tc := range cases {
+		t.Run("editor/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+
+			m.submit(t.Context(), tc.input, submitOptions{fromEditor: true, busyMode: busySubmitSteer})
+
+			assert.Zero(t, rt.runCalls, "lean TUI must handle auth command locally instead of forwarding to the agent")
+			assert.False(t, m.busy)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+			assert.Contains(t, transcript, "--lean")
+		})
+
+		t.Run("startup-first/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			first := tc.input
+
+			m.dispatchStartupMessages(t.Context(), &first, "", []string{"must not run"})
+
+			assert.Zero(t, rt.runCalls, "lean startup first message must handle auth command locally")
+			assert.False(t, m.busy)
+			assert.Empty(t, m.queue)
+			assert.Contains(t, strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n"), "Skipped 1 queued startup")
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+		})
+
+		t.Run("startup-queued/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &recordingRunRuntime{
+				cycleThinkingRuntime: &cycleThinkingRuntime{},
+				ran:                  make(chan string, 4),
+			}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			first := "hello"
+
+			m.dispatchStartupMessages(t.Context(), &first, "", []string{tc.input, "follow-up"})
+
+			require.True(t, m.busy, "initial normal prompt should start a run")
+			require.Equal(t, "hello", <-rt.ran, "initial normal prompt should reach the agent")
+			require.Empty(t, m.queue)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+			assert.Contains(t, transcript, "Skipped 1 queued startup")
+			assert.False(t, m.finishBusy(t.Context()))
+			assert.Empty(t, rt.ran)
+		})
+
+		t.Run("queue-drain/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			m.busy = true
+			m.enqueueFollowUp(t.Context(), tc.input, tc.input)
+
+			assert.False(t, m.finishBusy(t.Context()))
+			assert.Zero(t, rt.runCalls, "queue drain must reject literal auth command locally instead of starting an agent run")
+			assert.False(t, m.busy)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+		})
+	}
+
+	t.Run("queue-mode-expanded-command-reaches-agent", func(t *testing.T) {
+		t.Parallel()
+
+		for _, expanded := range []string{"/logout check auth flow", "/login verify oauth setup"} {
+			rt := &recordingRunRuntime{
+				cycleThinkingRuntime: &cycleThinkingRuntime{},
+				ran:                  make(chan string, 2),
+			}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			m.busy = true
+
+			m.dispatchUserMessage(t.Context(), "/review", expanded, busySubmitQueue)
+			require.Len(t, m.queue, 1)
+
+			assert.True(t, m.finishBusy(t.Context()), "expanded custom command must still reach the agent")
+			require.Equal(t, expanded, <-rt.ran)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.NotContains(t, transcript, "is not available in lean mode")
+		}
+	})
 }

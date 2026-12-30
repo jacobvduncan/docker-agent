@@ -9,6 +9,8 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/session"
@@ -19,7 +21,7 @@ import (
 // sidebar's agent/model/thinking display. It returns false when sending was
 // aborted (e.g. the context was cancelled). Shared by EmitStartupInfo and
 // EmitAgentInfo so both render identical model labels.
-func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent, send func(Event) bool) bool {
+func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent, send func(Event) bool) (bool, []*latest.HarnessConfig) {
 	modelID := r.getEffectiveModelID(ctx, a)
 	modelLabel := modelID.String()
 	contextLimit := r.contextLimitForAgentModel(ctx, a, modelID)
@@ -27,7 +29,7 @@ func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent,
 	var primaryLimit int64
 	if a.CompactionModel() != nil {
 		var compactionLimit int64
-		compactionModel, primaryLimit, compactionLimit = r.compactionCapAttribution(ctx, a, modelID)
+		compactionModel, primaryLimit, compactionLimit = r.compaction.capAttribution(ctx, a, modelID)
 		if !compactionCaps(primaryLimit, compactionLimit) {
 			compactionModel, primaryLimit = "", 0
 		}
@@ -42,16 +44,17 @@ func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent,
 	info.CompactionModel = compactionModel
 	info.PrimaryContextLimit = primaryLimit
 	if !send(info) {
-		return false
+		return false, nil
 	}
-	return send(TeamInfo(r.agentDetailsFromTeam(ctx), r.currentAgentName()))
+	details, pending := r.agentDetailsFromTeamWithPending(ctx)
+	return send(TeamInfo(details, r.currentAgentName())), pending
 }
 
 func (r *LocalRuntime) contextLimitForAgentModel(ctx context.Context, a *agent.Agent, modelID modelsdev.ID) int64 {
 	if a == nil || modelID.IsZero() {
 		return 0
 	}
-	return r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
+	return r.compaction.effectiveContextLimit(ctx, a, r.compaction.resolveContextLimit(ctx, a.Model(ctx), modelID))
 }
 
 // EmitAgentInfo implements [Runtime.EmitAgentInfo]: it refreshes the agent and
@@ -61,13 +64,18 @@ func (r *LocalRuntime) EmitAgentInfo(ctx context.Context, events EventSink) {
 	if a == nil {
 		return
 	}
-	r.emitAgentAndTeamInfo(ctx, a, func(event Event) bool {
+	send := func(event Event) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		events.Emit(event)
 		return true
-	})
+	}
+	ok, pendingHarnesses := r.emitAgentAndTeamInfo(ctx, a, send)
+	if !ok {
+		return
+	}
+	r.refreshPendingHarnesses(ctx, pendingHarnesses, send)
 }
 
 // EmitStartupInfo emits initial agent, team, and toolset information for immediate sidebar display.
@@ -96,7 +104,8 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// Emit agent and team information immediately for fast sidebar display.
 	// Use getEffectiveModelID to account for active fallback cooldowns.
 	modelID := r.getEffectiveModelID(ctx, a)
-	if !r.emitAgentAndTeamInfo(ctx, a, send) {
+	ok, pendingHarnesses := r.emitAgentAndTeamInfo(ctx, a, send)
+	if !ok {
 		return
 	}
 
@@ -165,7 +174,41 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// persistent notice with the actual server-side explanation — otherwise
 	// the user only sees the toolset disappear from the sidebar with no clue
 	// as to why.
-	r.emitAgentWarnings(a, events)
+	r.toolsets.emitAgentWarnings(a, events)
+
+	r.refreshPendingHarnesses(ctx, pendingHarnesses, send)
+}
+
+func (r *LocalRuntime) refreshPendingHarnesses(ctx context.Context, pending []*latest.HarnessConfig, send func(Event) bool) {
+	if len(pending) == 0 || ctx.Err() != nil {
+		return
+	}
+	lookupCtx := harness.WithBlockingDiscovery(ctx)
+	const maxRefreshAttempts = 3
+	for attempt := range maxRefreshAttempts {
+		var resolved bool
+		for _, cfg := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if caps, err := r.harnessThinkingLevels(lookupCtx, cfg); err == nil && len(caps.Levels) > 0 {
+				resolved = true
+			}
+		}
+		if !resolved || ctx.Err() != nil {
+			if attempt > 0 && ctx.Err() == nil {
+				details, _ := r.agentDetailsFromTeamWithPending(ctx)
+				send(TeamInfo(details, ""))
+			}
+			return
+		}
+		details, nextPending := r.agentDetailsFromTeamWithPending(ctx)
+		if len(nextPending) == 0 || attempt == maxRefreshAttempts-1 {
+			send(TeamInfo(details, ""))
+			return
+		}
+		pending = nextPending
+	}
 }
 
 // emitToolsProgressively loads tools from each toolset and emits progress updates.
@@ -189,7 +232,7 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 	// Start scheduling and outcome classification are shared with the turn path.
 	// Channels retain configuration order while allowing early toolsets to be
 	// listed without waiting for slower later ones.
-	starts := a.StartToolSets(ctx, r.toolStartTimeout)
+	starts := a.StartToolSets(ctx, r.toolsets.toolStartTimeout)
 
 	// Load tools from each toolset and emit progress
 	var totalTools int
@@ -211,8 +254,8 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 			slog.DebugContext(ctx, "Toolset start canceled; skipping", "agent", a.Name(), "toolset", desc, "cause", outcome.Err)
 			continue
 		case tools.StartTimedOut:
-			slog.WarnContext(ctx, "Toolset start timed out; skipping", "agent", a.Name(), "toolset", desc, "timeout", r.toolStartTimeout)
-			a.AddToolWarning(fmt.Sprintf("%s is taking too long to start (>%s) — it keeps starting in the background and its tools appear once it is ready", desc, r.toolStartTimeout))
+			slog.WarnContext(ctx, "Toolset start timed out; skipping", "agent", a.Name(), "toolset", desc, "timeout", r.toolsets.toolStartTimeout)
+			a.AddToolWarning(fmt.Sprintf("%s is taking too long to start (>%s) — it keeps starting in the background and its tools appear once it is ready", desc, r.toolsets.toolStartTimeout))
 			continue
 		case tools.StartAuthorizationRequired:
 			if outcome.ReportRecovery {
@@ -249,7 +292,7 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 		// this startup sidebar pass — the toolset is not torn down, so a
 		// slow-but-responsive one is listed (and counted) again on the next
 		// turn or tool-change refresh.
-		ts, err := listToolsWithTimeout(ctx, toolset, r.toolListTimeout)
+		ts, err := listToolsWithTimeout(ctx, toolset, r.toolsets.toolListTimeout)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to list tools from toolset; skipping",
 				"agent", a.Name(), "toolset", tools.DescribeToolSet(toolset), "error", err)

@@ -1,7 +1,7 @@
 package chat
 
 import (
-	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -108,14 +108,13 @@ func TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner(t *
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		providerCalls.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		payload := `{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}]}`
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+		_, _ = io.WriteString(w, "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i\",\"status\":\"completed\"}}\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
 
 	cfg := &latest.ModelConfig{
 		Provider:           "google",
-		Model:              "gemini-2.5-flash-image",
+		Model:              "gemini-3.1-flash-image",
 		OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 	}
 	env := environment.NewMapEnvProvider(map[string]string{
@@ -199,5 +198,5 @@ func TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner(t *
 	assert.Contains(t, rec.errorMessages[0], "tools")
 	assert.Zero(t, rec.appendCalls, "no assistant text may be appended after a rejected request")
 	assert.Zero(t, rec.appendReasoningCalls, "no reasoning may be appended after a rejected request")
-	assert.False(t, p.working, "the chat page must not be left in a working state after the stream stops")
+	assert.False(t, p.run.working, "the chat page must not be left in a working state after the stream stops")
 }

@@ -14,16 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/runtime"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
@@ -45,9 +42,6 @@ func (m *mockRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, erro
 	return nil, nil
 }
 
-func (m *mockRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus { return nil }
-func (m *mockRuntime) RestartToolset(context.Context, string) error       { return nil }
-
 func (m *mockRuntime) EmitStartupInfo(ctx context.Context, sess *session.Session, events runtime.EventSink) {
 }
 func (m *mockRuntime) EmitAgentInfo(context.Context, runtime.EventSink) {}
@@ -68,52 +62,17 @@ func (m *mockRuntime) ResumeElicitation(ctx context.Context, action tools.Elicit
 func (m *mockRuntime) SessionStore() session.Store { return m.store }
 func (m *mockRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink) {
 }
-func (m *mockRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (m *mockRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (m *mockRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
-
-func (m *mockRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return make(map[string]mcptools.PromptInfo)
-}
-
-func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
 
 func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
-	sess.Title = title
+	sess.SetTitle(title)
 	return nil
 }
-func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
 func (m *mockRuntime) Close() error                                              { return nil }
 func (m *mockRuntime) Stop()                                                     {}
 func (m *mockRuntime) Steer(_ context.Context, _ runtime.QueuedMessage) error    { return nil }
 func (m *mockRuntime) FollowUp(_ context.Context, _ runtime.QueuedMessage) error { return nil }
 func (m *mockRuntime) QueueStatus() runtime.QueueStatus                          { return runtime.QueueStatus{} }
-
-func (m *mockRuntime) TogglePause(context.Context) (bool, error) { return false, nil }
-
-func (m *mockRuntime) SetAgentModel(context.Context, string, string) error {
-	return nil
-}
-
-func (m *mockRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (m *mockRuntime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-func (m *mockRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
-func (m *mockRuntime) SupportsModelSwitching() bool                               { return false }
-func (m *mockRuntime) OnToolsChanged(func(runtime.Event))                         {}
-func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (m *mockRuntime) OnElicitationRequest(func(runtime.Event))                   {}
+func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                     {}
 
 // Verify mockRuntime implements runtime.Runtime
 var _ runtime.Runtime = (*mockRuntime)(nil)
@@ -177,10 +136,10 @@ func TestApp_Run_HoldsStreamGuardForStreamDuration(t *testing.T) {
 		var guard sync.Mutex
 
 		app := &App{
-			runtime:     rt,
-			session:     session.New(),
-			events:      make(chan tea.Msg, 16),
-			streamGuard: &guard,
+			runtime: rt,
+			session: session.New(),
+			events:  eventHub{events: make(chan tea.Msg, 16)},
+			streams: streamController{streamGuard: &guard},
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -215,7 +174,8 @@ func TestApp_AcquireStreamGuard_NoopWhenUnset(t *testing.T) {
 	t.Parallel()
 
 	app := &App{}
-	release := app.acquireStreamGuard()
+	release, ok := app.streams.acquireStreamGuardFor(app.streams.currentStreamGuard())
+	require.True(t, ok)
 	require.NotPanics(t, release)
 }
 
@@ -227,7 +187,7 @@ func TestApp_Retry_SuppressesReEmittedUserMessage(t *testing.T) {
 		app := &App{
 			runtime: &retryMockRuntime{},
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -286,7 +246,7 @@ func TestApp_Start_ForwardsBackgroundEvents(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		app.Start(t.Context())
@@ -355,7 +315,7 @@ func TestApp_Start_ForwardsElicitationRequests(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		app.Start(t.Context())
@@ -386,7 +346,7 @@ func TestApp_SendEvent_DeliversElicitationWithoutDedupe(t *testing.T) {
 	t.Parallel()
 
 	events := make(chan tea.Msg, 16)
-	app := &App{events: events}
+	app := &App{events: eventHub{events: events}}
 	ctx := t.Context()
 
 	ev := runtime.ElicitationRequest("need input", "form", nil, "", "eid-dup", "", "sess-1", nil, "worker")
@@ -409,7 +369,7 @@ func TestApp_ResumeElicitation_ForwardsID(t *testing.T) {
 	t.Parallel()
 
 	rt := &elicitationRequestMockRuntime{}
-	app := &App{runtime: rt, events: make(chan tea.Msg, 16)}
+	app := &App{runtime: rt, events: eventHub{events: make(chan tea.Msg, 16)}}
 
 	require.NoError(t, app.ResumeElicitation(t.Context(), tools.ElicitationActionAccept, nil, "eid-clear"))
 
@@ -526,7 +486,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
@@ -560,26 +520,39 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		assert.Contains(t, err.Error(), "no active session")
 	})
 
-	t.Run("returns ErrTitleGenerating when generation in progress", func(t *testing.T) {
+	t.Run("supersedes in-flight auto title generation", func(t *testing.T) {
 		t.Parallel()
 
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
 		rt := &mockRuntime{}
-		sess := session.New()
+		sess := session.New(session.WithUserMessage("hello"))
 		events := make(chan tea.Msg, 16)
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
+			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return "Auto Title", nil
+			}},
 		}
 
-		// Simulate title generation in progress
-		app.titleGenerating.Store(true)
+		app.maybeStartAutoTitle(ctx, sess)
+		<-started
+		require.True(t, app.IsTitleGenerating())
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
-		require.ErrorIs(t, err, ErrTitleGenerating)
-
-		// Title should not be updated
-		assert.Empty(t, sess.Title)
+		require.NoError(t, err)
+		assert.Equal(t, "New Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.False(t, app.IsTitleGenerating())
 	})
 }
 
@@ -684,9 +657,9 @@ func TestApp_SubscribeWith_FanOutToMultipleSubscribers(t *testing.T) {
 
 		// Wait until both subscribers are registered before publishing.
 		synctest.Wait()
-		require.Len(t, app.subs, 2)
+		require.Len(t, app.events.subs, 2)
 
-		app.events <- runtime.SessionTitle("sess", "hello")
+		app.events.events <- runtime.SessionTitle("sess", "hello")
 
 		for _, ch := range []chan tea.Msg{a, b} {
 			select {
@@ -730,7 +703,7 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 			// titleGen is nil - no title generator available
 		}
 
@@ -742,17 +715,29 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 	t.Run("returns ErrTitleGenerating when already generating", func(t *testing.T) {
 		t.Parallel()
 
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
 		rt := &mockRuntime{}
 		sess := session.New()
 		events := make(chan tea.Msg, 16)
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
+			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return "Generated Title", nil
+			}},
 		}
 
-		// Simulate title generation already in progress
-		app.titleGenerating.Store(true)
+		require.NoError(t, app.RegenerateSessionTitle(ctx))
+		<-started
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
@@ -771,10 +756,10 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		ctx:     t.Context,
 		runtime: &mockRuntime{},
 		session: session.New(),
-		events:  events,
+		events:  eventHub{events: events},
 	}
 
-	app.InjectUserMessage(t.Context(), "do the thing")
+	app.InjectUserMessage(runtime.WithRecall(t.Context(), true), "do the thing")
 
 	select {
 	case msg := <-events:
@@ -782,9 +767,35 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		sendMsg, ok := msg.(messages.SendMsg)
 		require.True(t, ok, "should emit a SendMsg, got %T", msg)
 		assert.Equal(t, "do the thing", sendMsg.Content)
+		assert.True(t, sendMsg.Recall)
 	default:
 		t.Fatal("expected a SendMsg to be emitted")
 	}
+}
+
+func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &mockRuntime{}
+		app := &App{runtime: rt, session: sess, events: eventHub{events: make(chan tea.Msg, 16)}}
+		ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
+		defer cancel()
+
+		app.Run(ctx, cancel, "job finished", nil)
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+
+		steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
+		require.NoError(t, err)
+		assert.True(t, steered.Recall)
+		typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
+		require.NoError(t, err)
+		assert.False(t, typed.Recall)
+	})
 }
 
 func TestApp_DropAttachedFile(t *testing.T) {
@@ -907,10 +918,15 @@ type thinkingLevelsMockRuntime struct {
 	mockRuntime
 
 	levels []effort.Level
+	err    error
 }
 
 func (m *thinkingLevelsMockRuntime) CurrentAgentThinkingLevels(context.Context) []effort.Level {
 	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) ResolveCurrentAgentThinkingLevels(context.Context) ([]effort.Level, error) {
+	return m.levels, m.err
 }
 
 func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
@@ -919,6 +935,8 @@ func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
 	app := New(t.Context(), &mockRuntime{}, session.New())
 	assert.Nil(t, app.CurrentAgentThinkingLevels(t.Context()),
 		"runtimes without a thinking-levels resolution degrade to no /effort candidates")
+	_, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
 }
 
 func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T) {
@@ -928,6 +946,56 @@ func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T)
 	app := New(t.Context(), rt, session.New())
 
 	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, app.CurrentAgentThinkingLevels(t.Context()))
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, got)
+}
+
+func TestApp_ResolveCurrentAgentThinkingLevels_PreservesPendingError(t *testing.T) {
+	t.Parallel()
+
+	rt := &thinkingLevelsMockRuntime{err: harness.ErrDiscoveryPending}
+	app := New(t.Context(), rt, session.New())
+
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	assert.Nil(t, got)
+	require.ErrorIs(t, err, harness.ErrDiscoveryPending)
+}
+
+func TestAppUnsupportedCapabilities(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	a := New(ctx, &mockRuntime{}, session.New())
+
+	// ModelSwitcher
+	assert.False(t, a.SupportsModelSwitching())
+	assert.Nil(t, a.AvailableModels(ctx))
+	err := a.SetCurrentAgentModel(ctx, "openai/gpt-4o")
+	require.ErrorContains(t, err, "model switching not supported")
+
+	// ThinkingLevelController
+	_, err = a.CycleAgentThinkingLevel(ctx)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+	_, err = a.SetAgentThinkingLevel(ctx, effort.High)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// MCPPromptRunner
+	prompts := a.CurrentMCPPrompts(ctx)
+	assert.NotNil(t, prompts)
+	assert.Empty(t, prompts)
+	_, err = a.ExecuteMCPPrompt(ctx, "prompt", nil)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// ToolsetManager
+	assert.Nil(t, a.CurrentAgentToolsetStatuses())
+	err = a.RestartToolset(ctx, "toolset")
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// PauseController
+	paused, supported := a.TogglePause()
+	assert.False(t, paused)
+	assert.False(t, supported)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {
@@ -972,7 +1040,7 @@ func TestApp_CompactLiveSession_BridgesEventsIntoStream(t *testing.T) {
 		assert.Equal(t, "child-1", rt.compactedID)
 
 		select {
-		case msg := <-app.events:
+		case msg := <-app.events.events:
 			msg = unwrappedTestEvent(msg)
 			evt, ok := msg.(*runtime.SessionCompactionEvent)
 			require.True(t, ok, "expected SessionCompactionEvent, got %T", msg)
@@ -1100,7 +1168,7 @@ func TestReview_RemoteRuntimeElicitationIsStillDelivered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := &remoteLikeMockRuntime{}
 		events := make(chan tea.Msg, 16)
-		app := &App{runtime: rt, session: session.New(), events: events}
+		app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 
 		app.Start(t.Context())
 
@@ -1124,7 +1192,7 @@ func TestReview_ForegroundElicitationIsNotDeliveredTwice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := &composedElicitationMockRuntime{}
 		events := make(chan tea.Msg, 16)
-		app := &App{runtime: rt, session: session.New(), events: events}
+		app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 
 		app.Start(t.Context())
 		require.NotNil(t, rt.handler, "Start must register the OnElicitationRequest handler")
@@ -1156,6 +1224,16 @@ func TestMustSkipMirroredElicitation_ConcreteRuntimeClassification(t *testing.T)
 		"LocalRuntime mirrors OnElicitationRequest sink deliveries onto RunStream; App must skip the duplicate RunStream copy")
 	assert.False(t, mustSkipMirroredElicitation((*remote.Runtime)(nil)),
 		"remote.Runtime delivers elicitations ONLY via RunStream (its OnElicitationRequest sink is a no-op); App must not skip that copy")
+}
+
+func TestApp_IsRemoteRuntime_ConcreteClassification(t *testing.T) {
+	t.Parallel()
+
+	localApp := &App{runtime: &runtime.LocalRuntime{}}
+	remoteApp := &App{runtime: &remote.Runtime{}}
+	assert.False(t, localApp.IsRemoteRuntime())
+	assert.True(t, remoteApp.IsRemoteRuntime())
+	assert.False(t, (*App)(nil).IsRemoteRuntime())
 }
 
 // elicitationEntryPoint names one of App's three RunStream-forwarding entry
@@ -1203,7 +1281,7 @@ func TestElicitationDeliveryAcrossEntryPoints(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					rt := &composedElicitationMockRuntime{}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: session.New(), events: events}
+					app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 					app.Start(t.Context())
 					require.NotNil(t, rt.handler, "Start must register the OnElicitationRequest handler")
 
@@ -1222,7 +1300,7 @@ func TestElicitationDeliveryAcrossEntryPoints(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					rt := &remoteLikeMockRuntime{}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: session.New(), events: events}
+					app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 					app.Start(t.Context())
 
 					ctx, cancel := context.WithCancel(t.Context())
@@ -1311,7 +1389,7 @@ func streamStoppedEvents(msgs []tea.Msg) []*runtime.StreamStoppedEvent {
 // runtime documents the channel close, not receipt of StreamStoppedEvent,
 // as the terminal signal, and drops the event under back-pressure
 // (LocalRuntime.finalizeEventChannel's non-blocking emit) — a fast local
-// model streaming faster than the persistence observer can keep up
+// model streaming faster than the consumer can keep up
 // reliably triggers this. Run/Retry/RunWithMessage all funnel through
 // forwardRunStreamEvents, so every case is driven across all three via
 // elicitationEntryPoints, mirroring TestElicitationDeliveryAcrossEntryPoints.
@@ -1332,7 +1410,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.AgentChoice("mock", sess.ID, "partial content"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1361,7 +1439,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.StreamStopped(sess.ID, "mock", "normal"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1386,7 +1464,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.StreamStopped(subSessionID, "worker", "normal"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1420,7 +1498,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						cancelAfterScript: cancel,
 					}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ep.invoke(app, ctx, cancel)
 
@@ -1442,7 +1520,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.ErrorForSession(sess.ID, "boom"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1460,13 +1538,71 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 	}
 }
 
-func (m *mockRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
-}
-
 func unwrappedTestEvent(msg tea.Msg) tea.Msg {
 	if event, ok := msg.(generationEvent); ok {
 		return event.inner
 	}
 	return msg
 }
+
+type deletedStreamGuard struct{ sync.Mutex }
+
+func (*deletedStreamGuard) Deleted() bool { return true }
+
+// A direct run refused because its session was deleted must still end with a
+// StreamStoppedEvent, otherwise the chat page stays on "Working…".
+func TestApp_DirectRunOnDeletedSessionEmitsStreamStopped(t *testing.T) {
+	t.Parallel()
+
+	for name, start := range map[string]func(context.Context, context.CancelFunc, *App){
+		"Run": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Run(ctx, cancel, "hello", nil)
+		},
+		"Retry": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Retry(ctx, cancel)
+		},
+		"RunWithMessage": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.RunWithMessage(ctx, cancel, session.UserMessage("hello"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				events := make(chan tea.Msg, 16)
+				sess := session.New()
+				// A nil-embedded Runtime panics if the run reaches RunStream.
+				a := &App{
+					runtime: &namedOnlyRuntime{},
+					session: sess,
+					events:  eventHub{events: events},
+					streams: streamController{streamGuard: &deletedStreamGuard{}},
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start(ctx, cancel, a)
+				synctest.Wait()
+
+				var stopped []*runtime.StreamStoppedEvent
+				for draining := true; draining; {
+					select {
+					case msg := <-events:
+						if ev, ok := unwrappedTestEvent(msg).(*runtime.StreamStoppedEvent); ok {
+							stopped = append(stopped, ev)
+						}
+					default:
+						draining = false
+					}
+				}
+				require.Len(t, stopped, 1)
+				assert.Equal(t, sess.ID, stopped[0].SessionID)
+				assert.Empty(t, sess.Messages)
+			})
+		})
+	}
+}
+
+type namedOnlyRuntime struct{ runtime.Runtime }
+
+func (*namedOnlyRuntime) CurrentAgentName(context.Context) string { return "mock" }

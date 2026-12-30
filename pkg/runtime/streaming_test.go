@@ -2,21 +2,159 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/fake"
+	"github.com/docker/docker-agent/pkg/model/provider/openai"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
+
+func TestRunStream_ChatCompletionsMixedToolDelta(t *testing.T) {
+	t.Parallel()
+
+	const (
+		text  = `"content":"BODYXYZ","reasoning_content":"THINKXYZ"`
+		call  = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]`
+		mixed = text + "," + call
+		tail  = `data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}` + "\n\ndata: [DONE]\n\n"
+	)
+	chunk := func(delta, finish string) string {
+		return `data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{` + delta + `},"finish_reason":` + finish + `}]}` + "\n\n"
+	}
+	finish := chunk("", `"tool_calls"`)
+	for _, tc := range []struct {
+		name string
+		sse  string
+		want chat.FinishReason
+	}{
+		{"split", chunk(text, "null") + chunk(call, "null") + finish, chat.FinishReasonToolCalls},
+		{"mixed", chunk(mixed, "null") + finish, chat.FinishReasonToolCalls},
+		{"explicit tool_calls", chunk(mixed, `"tool_calls"`), chat.FinishReasonToolCalls},
+		{"held stop", chunk(mixed, `"stop"`), chat.FinishReasonToolCalls},
+		{"held length", chunk(mixed, `"length"`), chat.FinishReasonLength},
+		{"held refusal", chunk(mixed, `"content_filter"`), chat.FinishReasonRefusal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests, runs atomic.Int32
+			var next struct {
+				Messages []chat.Message `json:"messages"`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+				sse := chunk(`"content":"ENDXYZ"`, `"stop"`)
+				switch requests.Add(1) {
+				case 1:
+					sse = tc.sse
+				case 2:
+					assert.NoError(t, json.NewDecoder(req.Body).Decode(&next))
+				}
+				writer.Header().Set("Content-Type", "text/event-stream")
+				resp := &http.Response{Body: io.NopCloser(strings.NewReader(sse + tail))}
+				assert.NoError(t, fake.SimulatedStreamCopy(echo.New().NewContext(req, writer), resp, 0))
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx := t.Context()
+			client, err := openai.NewClient(ctx, &latest.ModelConfig{
+				Provider: "openai", Model: "gpt-4o", BaseURL: srv.URL,
+				ProviderOpts: map[string]any{"api_type": "openai_chatcompletions"},
+			}, environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}))
+			require.NoError(t, err)
+			lookup := tools.Tool{
+				Name: "lookup",
+				Handler: func(_ context.Context, call tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+					runs.Add(1)
+					assert.Equal(t, "call_1", call.ID)
+					assert.Equal(t, "{}", call.Function.Arguments)
+					return tools.ResultSuccess("TOOLXYZ"), nil
+				},
+			}
+			root := agent.New("root", "test", agent.WithModel(client), agent.WithToolSets(newStubToolSet(nil, []tools.Tool{lookup}, nil)))
+			store := durableStore(t)
+			rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root)), WithSessionStore(store),
+				WithModelStore(mockModelStore{}), WithSessionCompaction(false))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+			sess := session.New(session.WithUserMessage("hi"), session.WithToolsApproved(true))
+			events := drainRunStream(t, rt, sess)
+			srv.Close()
+			requireNoErrorEvents(t, events)
+			var transcript []string
+			for _, event := range events {
+				switch ev := event.(type) {
+				case *AgentChoiceEvent:
+					transcript = append(transcript, "text:"+ev.Content)
+				case *AgentChoiceReasoningEvent:
+					transcript = append(transcript, "reasoning:"+ev.Content)
+				case *PartialToolCallEvent:
+					transcript = append(transcript, "partial:"+ev.ToolCall.ID)
+				case *ToolCallsRetractedEvent:
+					transcript = append(transcript, "retracted:"+strings.Join(ev.ToolCallIDs, ","))
+				}
+			}
+			wantTranscript := []string{"reasoning:THINKXYZ", "text:BODYXYZ", "partial:call_1"}
+			if tc.want == chat.FinishReasonToolCalls {
+				wantTranscript = append(wantTranscript, "text:ENDXYZ")
+			} else {
+				wantTranscript = append(wantTranscript, "retracted:call_1")
+			}
+			assert.Equal(t, wantTranscript, transcript)
+
+			reloaded, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			messages := reloaded.GetAllMessages()
+			require.GreaterOrEqual(t, len(messages), 2)
+			first := messages[1].Message
+			assert.Equal(t, chat.MessageRoleAssistant, first.Role)
+			assert.Equal(t, "BODYXYZ", first.Content)
+			assert.Equal(t, "THINKXYZ", first.ReasoningContent)
+			assert.Equal(t, tc.want, first.FinishReason)
+			require.NotNil(t, first.Usage)
+			assert.Equal(t, int64(3), first.Usage.OutputTokens)
+			if tc.want != chat.FinishReasonToolCalls {
+				assert.Empty(t, first.ToolCalls)
+				assert.Zero(t, runs.Load())
+				assert.Equal(t, int32(1), requests.Load())
+				return
+			}
+
+			assert.Equal(t, int32(1), runs.Load())
+			require.Len(t, first.ToolCalls, 1)
+			assert.Equal(t, "call_1", first.ToolCalls[0].ID)
+			assert.Equal(t, "{}", first.ToolCalls[0].Function.Arguments)
+			require.Equal(t, int32(2), requests.Load())
+			require.GreaterOrEqual(t, len(next.Messages), 2)
+			assistant, result := next.Messages[len(next.Messages)-2], next.Messages[len(next.Messages)-1]
+			assert.Equal(t, chat.MessageRoleAssistant, assistant.Role)
+			assert.Equal(t, "BODYXYZ", assistant.Content)
+			assert.Equal(t, chat.MessageRoleTool, result.Role)
+			assert.Equal(t, "call_1", result.ToolCallID)
+			assert.Equal(t, "TOOLXYZ", result.Content)
+		})
+	}
+}
 
 // AddMedia appends a chunk carrying a generated-media delta (e.g. an inline
 // image blob), the way the Gemini adapter surfaces InlineData parts. name may
@@ -120,7 +258,7 @@ func TestHandleStream_Refusal(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -148,7 +286,7 @@ func TestHandleStream_RefusalDropsPartialToolCalls(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -177,7 +315,7 @@ func TestHandleStream_LengthDropsTruncatedToolCalls(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -192,6 +330,49 @@ func TestHandleStream_LengthDropsTruncatedToolCalls(t *testing.T) {
 		}
 	}
 	assert.True(t, retracted, "the truncated call must be announced as retracted")
+}
+
+// failingStream ends with err after its responses.
+type failingStream struct {
+	mockStream
+
+	err error
+}
+
+func (s *failingStream) Recv() (chat.MessageStreamResponse, error) {
+	r, err := s.mockStream.Recv()
+	if errors.Is(err, io.EOF) {
+		return r, s.err
+	}
+	return r, err
+}
+
+// A stream that fails withdraws the calls it announced: the retry or fallback
+// model streams its own, and may reuse their IDs for other tools.
+func TestHandleStream_FailedStreamRetractsToolCalls(t *testing.T) {
+	t.Parallel()
+
+	built := newStreamBuilder().
+		AddContent("let me check").
+		AddToolCallName("call_1", "pick_date").
+		AddToolCallArguments("call_1", `{"after":`).
+		Build()
+	stream := &failingStream{mockStream: *built, err: errors.New("connection reset")}
+
+	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+	sess := session.New(session.WithUserMessage("go"))
+	evCh := make(chan Event, 64)
+	_, err := handleStream(t.Context(), nil, stream, a, nil, sess, NewChannelSink(evCh), nil, testStreamIdleTimeout)
+	require.Error(t, err)
+	close(evCh)
+
+	var retracted [][]string
+	for _, ev := range drainEvents(evCh) {
+		if ev, ok := ev.(*ToolCallsRetractedEvent); ok {
+			retracted = append(retracted, ev.ToolCallIDs)
+		}
+	}
+	assert.Equal(t, [][]string{{"call_1"}}, retracted)
 }
 
 // TestHandleStream_LengthKeepsPartialText is the other half of the truncation
@@ -211,7 +392,7 @@ func TestHandleStream_LengthKeepsPartialText(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -238,7 +419,7 @@ func TestHandleStream_ToolCallAndStopInSameChunk(t *testing.T) {
 	evCh := make(chan Event, 64) // buffered so handleStream never blocks on Emit
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -268,7 +449,7 @@ func TestHandleStream_ToolCallThenSeparateStop(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -336,7 +517,7 @@ func TestHandleStream_MediaAccumulatesAlongsideText(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -368,7 +549,7 @@ func TestHandleStream_MediaOnlyTurnNotTreatedAsEmpty(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -400,7 +581,7 @@ func TestHandleStream_MultipleMediaBlobsInOneChunk(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -440,7 +621,7 @@ func TestHandleStream_MediaInTerminalChunkIsAccumulated(t *testing.T) {
 			evCh := make(chan Event, 64)
 			res, err := handleStream(
 				t.Context(), nil, stream, a, nil, sess,
-				NewChannelSink(evCh), testStreamIdleTimeout,
+				NewChannelSink(evCh), nil, testStreamIdleTimeout,
 			)
 			require.NoError(t, err)
 
@@ -469,7 +650,7 @@ func TestHandleStream_WhitespaceOnlyContentStops(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -496,7 +677,7 @@ func TestHandleStream_ContentOnlyBareEOFStops(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -550,7 +731,7 @@ func TestHandleStream_ConfiguredIdleTimeoutBoundary(t *testing.T) {
 		go func() {
 			_, err := handleStream(
 				t.Context(), func(error) { stream.Close() }, stream, a, nil, sess,
-				NewChannelSink(make(chan Event, 64)), testStreamIdleTimeout,
+				NewChannelSink(make(chan Event, 64)), nil, testStreamIdleTimeout,
 			)
 			resultCh <- err
 		}()
@@ -591,7 +772,7 @@ func TestHandleStream_IdleTimeout(t *testing.T) {
 		evCh := make(chan Event, 64)
 		res, err := handleStream(
 			t.Context(), cancelStream, stream, a, nil, sess,
-			NewChannelSink(evCh), 30*time.Second,
+			NewChannelSink(evCh), nil, 30*time.Second,
 		)
 
 		require.Error(t, err)
@@ -630,7 +811,7 @@ func TestHandleStream_IdleTimeoutAfterResponseStarted(t *testing.T) {
 
 				res, err := handleStream(
 					t.Context(), cancelStream, stream, a, nil, sess,
-					NewChannelSink(make(chan Event, 64)), 50*time.Millisecond,
+					NewChannelSink(make(chan Event, 64)), nil, 50*time.Millisecond,
 				)
 
 				require.ErrorIs(t, err, errStreamIdle)
@@ -695,7 +876,7 @@ func TestHandleStream_ContextCancellation(t *testing.T) {
 	// Use a long idle timeout so only context cancellation can trigger.
 	res, err := handleStream(
 		ctx, cancelStream, stream, a, nil, sess,
-		NewChannelSink(evCh), 10*time.Minute,
+		NewChannelSink(evCh), nil, 10*time.Minute,
 	)
 
 	require.Error(t, err)
@@ -729,7 +910,7 @@ func runMarkerStream(t *testing.T, stream *mockStream) (streamResult, string) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 	return res, agentChoiceText(evCh)
@@ -896,7 +1077,7 @@ func TestHandleStream_PreservesProviderToolCallID(t *testing.T) {
 	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, session.New(session.WithUserMessage("go")),
-		NewChannelSink(make(chan Event, 64)), testStreamIdleTimeout,
+		NewChannelSink(make(chan Event, 64)), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 	require.Len(t, res.Calls, 1)

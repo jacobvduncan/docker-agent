@@ -2,6 +2,7 @@ package agui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +24,10 @@ import (
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -431,13 +436,19 @@ func TestRun_ThreadKeepsServerSideHistory(t *testing.T) {
 func blockForbidden(t *testing.T, seen *[]string) (dagent.Opt, func() []runtime.Opt) {
 	t.Helper()
 
+	return blockPromptWhen(t, seen, func(prompt string) bool { return strings.Contains(prompt, "forbidden") })
+}
+
+func blockPromptWhen(t *testing.T, seen *[]string, reject func(string) bool) (dagent.Opt, func() []runtime.Opt) {
+	t.Helper()
+
 	const name = "test-block-forbidden"
 	var mu sync.Mutex
 	hook := func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		*seen = append(*seen, in.Prompt)
-		if strings.Contains(in.Prompt, "forbidden") {
+		if reject(in.Prompt) {
 			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
 		}
 		return nil, nil
@@ -481,8 +492,106 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
 	require.Equal(t, 1, prov.callCount())
 	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
-	// The thread keeps them.
-	assert.Equal(t, []string{"user: forbidden", "user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+	// The thread keeps the rejected prompt once, even though the hook ran twice.
+	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_BeforeModelDenialStaysOutOfFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	const name = "test-deny-first-model-call"
+	registry := hooks.NewRegistry()
+	var mu sync.Mutex
+	calls := 0
+	require.NoError(t, registry.RegisterBuiltin(name, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+	config := &latest.HooksConfig{BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: name}}}
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithHooks(config)), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	denied := server.run(t, userInput("thread-1", "run-1", "u1:denied"))
+	require.Contains(t, denied[len(denied)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Zero(t, prov.callCount())
+
+	allowed := server.run(t, userInput("thread-1", "run-2", "u1:denied", "u2:allowed"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: allowed"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: denied", "user: allowed", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_RetryKeepsLegacyProviderFailureInHistory(t *testing.T) {
+	t.Parallel()
+
+	store := sqliteStore(t)
+	legacy := session.New(session.WithID(sessionIDFor("thread-1")), session.WithOrigin(sessionOrigin))
+	first := session.UserMessage("first")
+	first.Message.MessageID = "u1"
+	legacy.AddMessage(first)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeModelError, Message: "fixture provider failure"})
+	second := session.UserMessage("second")
+	second.Message.MessageID = "u2"
+	legacy.AddMessage(second)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeHookBlocked, Message: "fixture hook denial"})
+	require.NoError(t, store.AddSession(t.Context(), legacy))
+
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+	retry := server.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retry[len(retry)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: first", "user: second"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: first", "user: second", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	// A worker from an earlier run finishes after the hook rejects this turn.
+	child := session.New(session.WithUserMessage("background task"))
+	require.NoError(t, server.store.AddSubSession(t.Context(), sessionIDFor("thread-1"), child))
+
+	server.run(t, userInput("thread-1", "run-2", "u1:forbidden", "u2:fine"))
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: forbidden", "user: background task", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_AcceptedRetryRemainsInFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"), text("again"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Equal(t, []string{"user: Hi", "assistant: answer"}, server.transcript(t))
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "assistant: answer", "user: More"}, prov.conversation(1))
 }
 
 func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
@@ -501,14 +610,111 @@ func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
 	prov.setErr(nil)
 	retried := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
-	// The thread keeps both submissions; the hooks saw each of them.
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: recovered"}, server.transcript(t))
+	// The thread keeps one prompt; the hooks still saw both submissions.
+	assert.Equal(t, []string{"user: Hi", "assistant: recovered"}, server.transcript(t))
 	assert.Equal(t, []string{"Hi", "Hi"}, seen)
+	assert.Equal(t, []string{"user: Hi"}, prov.conversation(1))
 
 	// The message is known: it is not submitted a third time.
 	status, _, body := server.post(t, userInput("thread-1", "run-3", "u1:Hi"))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, "no new user message")
+}
+
+func TestRun_AcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	prov.setErr(errors.New("simulated model failure"))
+	accepted := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Contains(t, accepted[len(accepted)-1], "RUN_ERROR")
+
+	prov.setErr(nil)
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "user: More"}, prov.conversation(1))
+}
+
+func TestRun_HarnessAcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-deny-first-harness-call"
+	registry := hooks.NewRegistry()
+	var hookCalls atomic.Int32
+	require.NoError(t, registry.RegisterBuiltin(hookName, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		if hookCalls.Add(1) == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+
+	store := sqliteStore(t)
+	provider := &retryHarnessProvider{}
+	root := dagent.New("root", "", dagent.WithHarness(&latest.HarnessConfig{Type: "codex"}), dagent.WithHooks(&latest.HooksConfig{
+		BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: hookName}},
+	}))
+	server := startServer(t, team.New(team.WithAgents(root)), store, RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{
+			runtime.WithHooksRegistry(registry),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) { return provider, nil }),
+		}
+	}
+
+	blocked := server.run(t, userInput("thread-1", "run-1", "u1:original prompt"))
+	require.Contains(t, blocked[len(blocked)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Empty(t, provider.prompts())
+	stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	messages := stored.GetAllMessages()
+	require.Len(t, messages, 1)
+	require.False(t, stored.PromptAccepted(&messages[0]))
+
+	failed := server.run(t, userInput("thread-1", "run-2", "u1:original prompt"))
+	require.Contains(t, failed[len(failed)-1], "simulated harness failure")
+	require.Equal(t, []string{"original prompt"}, provider.prompts())
+
+	followUp := server.run(t, userInput("thread-1", "run-3", "u1:original prompt", "u2:follow up"))
+	require.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", followUp[len(followUp)-1])
+	assert.Equal(t, []string{"original prompt", "original prompt\n\nfollow up"}, provider.prompts())
+	assert.Equal(t, []string{"user: original prompt", "user: follow up", "assistant: answer"}, server.transcript(t))
+}
+
+type retryHarnessProvider struct {
+	mu       sync.Mutex
+	requests []string
+}
+
+func (*retryHarnessProvider) Name() string { return "codex" }
+
+func (p *retryHarnessProvider) Run(_ context.Context, prompt string, emit func(harness.Event)) error {
+	p.mu.Lock()
+	p.requests = append(p.requests, prompt)
+	first := len(p.requests) == 1
+	p.mu.Unlock()
+	if first {
+		return errors.New("simulated harness failure")
+	}
+	emit(harness.Event{Type: harness.EventResult, Result: "answer"})
+	return nil
+}
+
+func (*retryHarnessProvider) Resume(context.Context, string, string, func(harness.Event)) error {
+	return errors.New("unexpected resume of a harness that never issued a session ID")
+}
+
+func (p *retryHarnessProvider) prompts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.requests)
 }
 
 // A run cut off before any answer leaves a thread that ends on its prompt.
@@ -524,17 +730,17 @@ func TestRun_RetryOfUnansweredPrompt(t *testing.T) {
 	server := startServer(t, singleAgentTeam(script(text("hello"), text("again"))), store, RunOptions{})
 
 	server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello"}, server.transcript(t))
 
 	// The next message is announced and stored as usual.
 	server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:More"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
 }
 
 func TestRun_ThreadSurvivesRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
@@ -558,7 +764,7 @@ func TestRun_ThreadSurvivesRestart(t *testing.T) {
 func TestRun_ResentBatchMemberIsNotReplayed(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"), text("three"))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
@@ -664,10 +870,27 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"duplicate message id":     {`{"threadId":"t","runId":"r","messages":[` + user + `,` + user + `]}`, "messages[1]: duplicate id"},
 		"mistyped threadId":        {`{"threadId":7,"runId":"r","messages":[` + user + `]}`, "invalid RunAgentInput"},
 		"missing runId":            {`{"threadId":"t","messages":[` + user + `]}`, "runId is required"},
-		"frontend tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"confirm","description":"d","parameters":{}}]}`, "frontend tools are not supported"},
+		"null tool":                {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[null]}`, "tools[0]: must be an object"},
+		"scalar tool":              {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[7]}`, "invalid RunAgentInput"},
+		"unnamed tool":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"description":"d"}]}`, "tools[0]: name must be"},
+		"bad tool name":            {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"pick date"}]}`, "tools[0]: name must be"},
+		"long tool name":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"` + strings.Repeat("x", 65) + `"}]}`, "tools[0]: name must be"},
+		"duplicate tool":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a"},{"name":"a"}]}`, `tools[1]: duplicate name \"a\"`},
+		"long tool description":    {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","description":"` + strings.Repeat("x", maxToolDescriptionSize+1) + `"}]}`, "description is longer"},
+		"untyped parameters":       {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"properties":{}}}]}`, `tools[0].parameters: type must be \"object\"`},
+		"reserved tool name":       {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"__structured_output__"}]}`, `tools[0]: name \"__structured_output__\" is reserved`},
+		"mistyped properties":      {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"type":"object","properties":"x"}}]}`, "tools[0].parameters: invalid JSON schema"},
+		"mistyped required":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"type":"object","required":5}}]}`, "tools[0].parameters: invalid JSON schema"},
+		"dangling $ref":            {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"type":"object","properties":{"b":{"$ref":"#/definitions/nope"}}}}]}`, "tools[0].parameters: invalid JSON schema"},
+		"remote $ref":              {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"type":"object","properties":{"b":{"$ref":"http://127.0.0.1:1/b.json"}}}}]}`, "tools[0].parameters: invalid JSON schema"},
+		"array parameters":         {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":{"type":"array"}}]}`, `type must be \"object\"`},
+		"scalar parameters":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"a","parameters":"object"}]}`, "tools[0].parameters: must be a JSON schema object"},
+		"too many tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[` + strings.Repeat(`{"name":"a"},`, maxFrontendTools) + `{"name":"a"}]}`, "at most"},
+		"unknown tool call":        {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok"}]}`, `tool call \"c1\" is unknown on this thread`},
+		"tool result without call": {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","content":"ok"}]}`, "messages[0].toolCallId is required"},
+		"duplicate tool result":    {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok"},{"id":"r2","role":"tool","toolCallId":"c1","content":"ok"}]}`, `messages[1]: duplicate result for tool call \"c1\"`},
+		"mistyped tool error":      {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok","error":true}]}`, "messages[0]: json: cannot unmarshal"},
 		"mistyped tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":"confirm"}`, "invalid RunAgentInput"},
-		"shared state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":{"count":1}}`, "shared state is not supported"},
-		"scalar state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":3}`, "shared state is not supported"},
 		"resume without approval":  {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"approve"}}]}`, "tool approval is disabled"},
 		"mistyped resume":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":"approve"}`, "invalid RunAgentInput"},
 		"null resume entry":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[null]}`, "resume[0].interruptId is required"},
@@ -682,14 +905,40 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"cancelled with payload":   {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"cancelled","payload":{"decision":"approve"}}]}`, "a cancelled interrupt takes no payload"},
 		"no messages":              {`{"threadId":"t","runId":"r"}`, "must end with a user message"},
 		"null messages":            {`{"threadId":"t","runId":"r","messages":null}`, "must end with a user message"},
-		"null message":             {`{"threadId":"t","runId":"r","messages":[null]}`, "messages[0]: id is required"},
+		"null message":             {`{"threadId":"t","runId":"r","messages":[null]}`, "messages[0]: must be an object"},
+		"scalar message":           {`{"threadId":"t","runId":"r","messages":["Hi"]}`, "messages[0]: must be an object"},
+		"mistyped messages":        {`{"threadId":"t","runId":"r","messages":{"id":"u1"}}`, "messages must be an array"},
+		"message without role":     {`{"threadId":"t","runId":"r","messages":[{"id":"u1","content":"Hi"}]}`, "messages[0]: role must be a string"},
+		"null role":                {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":null,"content":"Hi"}]}`, "messages[0]: role must be a string"},
+		"mistyped role":            {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":1,"content":"Hi"}]}`, "messages[0]: role must be a string"},
 		"message without id":       {`{"threadId":"t","runId":"r","messages":[{"role":"user","content":"Hi"}]}`, "messages[0]: id is required"},
-		"unknown role":             {`{"threadId":"t","runId":"r","messages":[{"id":"x","role":"robot","content":"Hi"}]}`, `unknown role`},
+		"only an unknown role":     {`{"threadId":"t","runId":"r","messages":[{"id":"x","role":"robot","content":"Hi"}]}`, "must end with a user message"},
 		"history ends with bot":    {`{"threadId":"t","runId":"r","messages":[` + user + `,{"id":"a1","role":"assistant","content":"Hello"}]}`, "must end with a user message"},
 		"empty user message":       {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":"  "}]}`, "user message content is empty"},
-		"binary content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]}]}`, "only text content is supported"},
-		"null content part":        {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[null]}]}`, "content[0] is not an object"},
+		"null part type":           {userParts(`{"type":null,"text":"Hi"}`), "content[0]: type must be a string"},
+		"mistyped part type":       {userParts(`{"type":7,"text":"Hi"}`), "content[0]: type must be a string"},
+		"untyped part":             {userParts(`{"text":"Hi"}`), "content[0]: type must be a string"},
+		"part without source":      {userParts(`{"type":"image"}`), "content[0]: source must be an object"},
+		"scalar source":            {userParts(`{"type":"image","source":"https://example.com/a.png"}`), "content[0]: source must be an object"},
+		"unknown source type":      {userParts(`{"type":"image","source":{"type":"s3","value":"bucket/a.png"}}`), "content[0]: source.type must be one of"},
+		"source without value":     {userParts(`{"type":"image","source":{"type":"data","mimeType":"image/png"}}`), "content[0]: source.value must be a string"},
+		"mistyped source value":    {userParts(`{"type":"image","source":{"type":"data","value":5,"mimeType":"image/png"}}`), "content[0]: source.value must be a string"},
+		"data without mimeType":    {userParts(`{"type":"image","source":{"type":"data","value":"AAAA"}}`), "content[0]: source.mimeType is required"},
+		"mistyped mimeType":        {userParts(`{"type":"image","source":{"type":"data","value":"AAAA","mimeType":7}}`), "content[0]: source.mimeType must be a string"},
+		"bad mimeType":             {userParts(`{"type":"image","source":{"type":"data","value":"AAAA","mimeType":"image/"}}`), "content[0]: source.mimeType is not a valid MIME type"},
+		"data with null mimeType":  {userParts(`{"type":"image","source":{"type":"data","value":"AAAA","mimeType":null}}`), "content[0]: source.mimeType is required"},
+		"null content part":        {userParts(`null`), "content[0]: must be an object"},
+		"later bad part":           {userParts(`{"type":"text","text":"Hi"}`, `{"type":"video"}`), "messages[0]: content[1]: source must be an object"},
 		"mistyped content part":    {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"text","text":5}]}]}`, "text must be a string"},
+		"mistyped protocolVersion": {`{"threadId":"t","runId":"r","protocolVersion":1,"messages":[` + user + `]}`, "protocolVersion must be a string"},
+		"next major version":       {`{"threadId":"t","runId":"r","protocolVersion":"2.0","messages":[` + user + `]}`, "is not supported: this server speaks AG-UI 1.0"},
+		"earlier major version":    {`{"threadId":"t","runId":"r","protocolVersion":"0.9","messages":[` + user + `]}`, "is not supported"},
+		"mistyped context":         {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":{"description":"d","value":"v"}}`, "context must be an array"},
+		"null context entry":       {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":[null]}`, "context[0]: must be an object"},
+		"scalar context entry":     {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":["v"]}`, "context[0]: must be an object"},
+		"context without value":    {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":[{"description":"d"}]}`, "context[0]: value must be a string"},
+		"mistyped description":     {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":[{"description":1,"value":"v"}]}`, "context[0]: description must be a string"},
+		"null context value":       {`{"threadId":"t","runId":"r","messages":[` + user + `],"context":[{"description":"d","value":null}]}`, "context[0]: value must be a string"},
 		"object content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":{"text":"Hi"}}]}`, "content must be a string"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -710,13 +959,19 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=r threadId=t", lines[len(lines)-1])
 }
 
+// userParts builds a RunAgentInput whose user message has the given raw
+// content parts.
+func userParts(parts ...string) string {
+	return `{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[` + strings.Join(parts, ",") + `]}]}`
+}
+
 func TestRun_RejectsOversizedBody(t *testing.T) {
 	t.Parallel()
 
 	prov := script(text("never"))
 	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
 
-	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", maxRequestBytes)))
+	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", int(defaultMaxRequestBytes))))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, status)
 	assert.Zero(t, prov.callCount())
 
@@ -724,7 +979,7 @@ func TestRun_RejectsOversizedBody(t *testing.T) {
 	// reading the whitespace that follows a valid object.
 	padded := io.MultiReader(
 		strings.NewReader(userInput("thread-1", "run-1", "u1:Hi")),
-		strings.NewReader(strings.Repeat(" ", maxRequestBytes)),
+		strings.NewReader(strings.Repeat(" ", int(defaultMaxRequestBytes))),
 	)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.url, padded)
 	require.NoError(t, err)
@@ -858,7 +1113,7 @@ func TestServe_ShutdownWaitsForRuns(t *testing.T) {
 	var canceled atomic.Bool
 	prov := script(toolCall("wait", "{}"))
 	tm := singleAgentTeam(prov, dagent.WithTools(blockingTool(started, &canceled)))
-	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	ln := listen(t)
 	handler, err := srv.handler(RunOptions{}, ln.Addr())
 	require.NoError(t, err)
@@ -1063,7 +1318,7 @@ func TestRun_SafetyPolicyDeniesTools(t *testing.T) {
 func TestRun_ResumedThreadFollowsTheServerSafetyPolicy(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	var executions atomic.Int32
 	prov := script(toolCall("lookup", "{}"), text("one"), toolCall("lookup", "{}"), text("two"))
 	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
@@ -1101,7 +1356,7 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 			return tools.ResultSuccess("late"), nil
 		},
 	}
-	srv := newServer(singleAgentTeam(script(toolCall("stubborn", "{}")), dagent.WithTools(stubborn)), "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(singleAgentTeam(script(toolCall("stubborn", "{}")), dagent.WithTools(stubborn)), session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	srv.drainTimeout = 50 * time.Millisecond
 	ln := listen(t)
 	handler, err := srv.handler(RunOptions{}, ln.Addr())
@@ -1135,4 +1390,179 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 			assert.NotContains(t, []string{"RUN_FINISHED", "RUN_ERROR"}, event.kind())
 		}
 	}
+}
+
+type countingModelStore struct {
+	calls atomic.Int32
+}
+
+func (s *countingModelStore) GetModel(context.Context, modelsdev.ID) (*modelsdev.Model, error) {
+	s.calls.Add(1)
+	return nil, errors.New("not found")
+}
+
+func (s *countingModelStore) GetDatabase(context.Context) (*modelsdev.Database, error) {
+	s.calls.Add(1)
+	return &modelsdev.Database{}, nil
+}
+
+func TestRun_UsesConfiguredModelStore(t *testing.T) {
+	t.Parallel()
+
+	modelStore := &countingModelStore{}
+	prov := script(text("hello"))
+	srv := startServerWithSafety(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	srv.run(t, userInput("thread-1", "run-1", "u1:hi"))
+	assert.Positive(t, modelStore.calls.Load())
+}
+
+func TestRun_SharedModelStoreRefreshesAfterExpiry(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		now = now.Add(d)
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "catalog.json")
+	cached, err := json.Marshal(modelsdev.CachedData{
+		Database: modelsdev.Database{Providers: map[string]modelsdev.Provider{
+			"openai": {Models: map[string]modelsdev.Model{
+				"gpt-4o": {Name: "v1", Limit: modelsdev.Limit{Context: 1000}, Cost: &modelsdev.Cost{Input: 1_000_000, Output: 1_000_000}},
+			}},
+		}},
+		LastRefresh: now.Add(-1 * time.Hour),
+		ETag:        `"v1"`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, cached, 0o600))
+
+	var (
+		fetches   atomic.Int32
+		failFetch atomic.Bool
+		nextDB    atomic.Pointer[modelsdev.Database]
+	)
+	modelStore, err := modelsdev.NewStore(
+		modelsdev.WithCache(cachePath),
+		modelsdev.WithNow(clock),
+		modelsdev.WithKnownProvider(catalog.IsKnownProvider),
+		modelsdev.WithFetcher(func(context.Context, string) (*modelsdev.Database, string, error) {
+			fetches.Add(1)
+			if failFetch.Load() {
+				return nil, "", errors.New("offline")
+			}
+			return nextDB.Load(), `"v2"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	prov := script(text("one"), text("two"), text("three"))
+	prov.id = modelsdev.NewID("openai", "gpt-4o")
+	sessStore := session.NewInMemorySessionStore()
+	srv := startServerWithSafety(t, singleAgentTeam(prov), sessStore, session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	// Run 1: fresh cache on disk -> v1 cost ($10 for 3 input + 7 output tokens).
+	srv.run(t, userInput("thread-1", "run-1", "u1:one"))
+	s1, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	assert.InDelta(t, 10.0, s1.TotalCost(), 1e-6)
+	assert.Zero(t, fetches.Load())
+
+	// Expire cache and fail the refresh -> stale cache serves v1 cost and is
+	// reused across all lookups in the turn without retrying on every lookup.
+	advance(24 * time.Hour)
+	failFetch.Store(true)
+	srv.run(t, userInput("thread-2", "run-2", "u2:two"))
+	s2, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-2"))
+	require.NoError(t, err)
+	assert.InDelta(t, 10.0, s2.TotalCost(), 1e-6)
+	assert.EqualValues(t, 1, fetches.Load())
+
+	// Once cooldown elapses and the network recovers with v2 pricing -> later
+	// run picks up updated metadata without restarting AG-UI.
+	advance(5 * time.Minute)
+	failFetch.Store(false)
+	nextDB.Store(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
+		"openai": {Models: map[string]modelsdev.Model{
+			"gpt-4o": {Name: "v2", Limit: modelsdev.Limit{Context: 2000}, Cost: &modelsdev.Cost{Input: 2_000_000, Output: 2_000_000}},
+		}},
+	}})
+	srv.run(t, userInput("thread-3", "run-3", "u3:three"))
+	s3, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-3"))
+	require.NoError(t, err)
+	assert.InDelta(t, 20.0, s3.TotalCost(), 1e-6)
+	assert.EqualValues(t, 2, fetches.Load())
+}
+
+func TestRun_StalledCatalogFetchDoesNotBlockCustomProvider(t *testing.T) {
+	t.Parallel()
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+	var fetches atomic.Int32
+	modelStore, err := modelsdev.NewStore(
+		modelsdev.WithCache(filepath.Join(t.TempDir(), "missing.json")),
+		modelsdev.WithKnownProvider(catalog.IsKnownProvider),
+		modelsdev.WithFetcher(func(context.Context, string) (*modelsdev.Database, string, error) {
+			if fetches.Add(1) == 1 {
+				close(fetchStarted)
+			}
+			<-releaseFetch
+			return nil, "", errors.New("stalled")
+		}),
+	)
+	require.NoError(t, err)
+
+	knownProv := script(text("from-known"))
+	knownProv.id = modelsdev.NewID("openai", "gpt-4o")
+	knownSrv := startServerWithSafety(t, singleAgentTeam(knownProv), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	customProv := script(text("from-custom"))
+	customProv.id = modelsdev.NewID("my_custom_provider", "local-model")
+	customSrv := startServerWithSafety(t, singleAgentTeam(customProv), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	// Start a run on a known provider that stalls waiting on models.dev.
+	knownErr := make(chan error, 1)
+	go func() {
+		_, reqErr := knownSrv.exchange(t.Context(), request{body: userInput("thread-known", "run-known", "u1:hi")})
+		knownErr <- reqErr
+	}()
+	select {
+	case <-fetchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for models.dev fetch to start")
+	}
+
+	// A run on a custom provider using the same shared store must complete without waiting.
+	customCtx, cancelCustom := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelCustom()
+	got, err := customSrv.exchange(customCtx, request{body: userInput("thread-custom", "run-custom", "u1:hi")})
+	require.NoError(t, err, "custom-provider run blocked behind stalled models.dev fetch")
+	lines := render(got.events)
+	require.NotEmpty(t, lines)
+	assert.Equal(t, "RUN_FINISHED runId=run-custom threadId=thread-custom", lines[len(lines)-1])
+	assert.EqualValues(t, 1, fetches.Load())
+
+	release()
+	require.NoError(t, <-knownErr)
 }

@@ -49,7 +49,7 @@ func withTestProviderRegistry(opts ...Opt) []Opt {
 		WithToolsetRegistry(testToolsetRegistry()),
 		WithExpander(js.NewJsExpander),
 		WithCodeMode(codemode.Wrap),
-		WithToon(toon.Wrap),
+		WithToonE(toon.WrapE),
 		WithDeferredTools(deferred.New),
 	}, opts...)
 }
@@ -125,6 +125,10 @@ func TestLoadExamples(t *testing.T) {
 	t.Cleanup(dmrServer.Close)
 	t.Setenv("MODEL_RUNNER_HOST", dmrServer.URL)
 
+	// Share one in-memory snapshot store across all example subtests so they
+	// never hit models.dev over the network.
+	modelsStore := testModelsDevStore()
+
 	for _, agentFilename := range examples {
 		t.Run(agentFilename, func(t *testing.T) {
 			t.Parallel()
@@ -146,8 +150,10 @@ func TestLoadExamples(t *testing.T) {
 			// redirects toolsets that write to disk (memory, RAG, cache, ...)
 			// away from the examples/ tree.
 			agentSource := config.NewFileSource(agentFilename)
-			runConfig := &config.RuntimeConfig{}
-			runConfig.WorkingDir = t.TempDir()
+			runConfig := &config.RuntimeConfig{
+				Config:                 config.Config{WorkingDir: t.TempDir()},
+				ModelsDevStoreOverride: modelsStore,
+			}
 
 			teams, err := Load(catalogContext(t), agentSource, runConfig, withTestProviderRegistry()...)
 			require.NoError(t, err)
@@ -176,7 +182,7 @@ func gatherExampleEnvVars(t *testing.T, examples []string) map[string]bool {
 		for _, env := range config.GatherEnvVarsForModels(ctx, cfg, environment.NewOsEnvProvider()) {
 			envs[env] = true
 		}
-		for _, env := range config.RequiredEvaluatorEnvVars(cfg) {
+		for _, env := range config.RequiredEvaluatorEnvVars(ctx, cfg, environment.NewOsEnvProvider()) {
 			envs[env] = true
 		}
 		toolEnvs, _ := config.GatherEnvVarsForTools(ctx, cfg)
@@ -199,6 +205,7 @@ func TestLoadDefaultAgent(t *testing.T) {
 		EnvProviderForTests: environment.NewEnvListProvider([]string{
 			"OPENAI_API_KEY=dummy",
 		}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 
 	teams, err := Load(t.Context(), agentSource, runConfig, withTestProviderRegistry()...)
@@ -236,7 +243,7 @@ func TestOverrideModel(t *testing.T) {
 			agentSource, err := sources.Resolve("testdata/basic.yaml", nil)
 			require.NoError(t, err)
 
-			team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{}, withTestProviderRegistry(WithConfigVersions(legacy.Register), WithModelOverrides(test.overrides))...)
+			team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(), withTestProviderRegistry(WithConfigVersions(legacy.Register), WithModelOverrides(test.overrides))...)
 			if test.expectedErr != "" {
 				require.Contains(t, err.Error(), test.expectedErr)
 			} else {
@@ -310,7 +317,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -339,7 +346,33 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+
+	t.Run("first_available title model", func(t *testing.T) {
+		data := []byte(`models:
+  primary:
+    provider: openai
+    model: gpt-5
+    title_model: fast
+  fast:
+    first_available:
+      - openai/gpt-4o-mini
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: primary
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -356,7 +389,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -369,6 +402,146 @@ agents:
 		models := root.TitleModels(t.Context())
 		require.Len(t, models, 1)
 		assert.Equal(t, "openai/gpt-4o", models[0].ID().String())
+	})
+}
+
+func TestTitleModelResolutionFromSelectedCandidate(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	t.Run("selected candidate title selector is resolved", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+      - slow
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: title-fast
+  slow:
+    provider: anthropic
+    model: claude-haiku-4-5
+  second:
+    provider: openai
+    model: gpt-4o-mini
+  title-fast:
+    first_available:
+      - openai/gpt-4o-mini
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title-selected.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+
+	t.Run("unused fallback title selector needs no credentials", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: openai/gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: title-second
+  title-second:
+    first_available:
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title-unused.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+}
+
+func TestCompactionModelResolutionFromSelectedCandidate(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	t.Run("selected candidate compaction selector is resolved", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+      - slow
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-fast
+  slow:
+    provider: anthropic
+    model: claude-haiku-4-5
+  second:
+    provider: openai
+    model: gpt-4o-mini
+  compaction-fast:
+    first_available:
+      - openai/gpt-4o-mini
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-selected.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
+	})
+
+	t.Run("unused fallback compaction selector needs no credentials", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: openai/gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-second
+  compaction-second:
+    first_available:
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-unused.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
 	})
 }
 
@@ -391,7 +564,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -416,7 +589,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -438,7 +611,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -456,7 +629,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -474,7 +647,7 @@ agents:
     instruction: test
 `)
 
-		_, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		_, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.ErrorContains(t, err, "compaction model 'typo' not found")
 	})
 
@@ -491,7 +664,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -516,7 +689,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -544,7 +717,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -570,7 +743,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -587,7 +760,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -611,7 +784,7 @@ func TestCompactionThresholdResolution(t *testing.T) {
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -632,7 +805,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -654,7 +827,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -670,7 +843,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -688,7 +861,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -711,7 +884,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -734,7 +907,7 @@ agents:
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -755,7 +928,7 @@ func TestSessionCompactionKnob(t *testing.T) {
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -772,7 +945,7 @@ func TestSessionCompactionKnob(t *testing.T) {
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -789,7 +962,7 @@ func TestSessionCompactionKnob(t *testing.T) {
     instruction: test
 `)
 
-		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		team, err := Load(t.Context(), config.NewBytesSource("session_compaction.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 		require.NoError(t, err)
 
 		root, err := team.Agent("root")
@@ -813,7 +986,7 @@ func TestLoadHarnessAgentWithoutModel(t *testing.T) {
       type: codex
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("harness.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("harness.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	coder, err := team.Agent("coder")
@@ -829,7 +1002,7 @@ func TestToolsetInstructions(t *testing.T) {
 	agentSource, err := sources.Resolve("testdata/tool-instruction.yaml", nil)
 	require.NoError(t, err)
 
-	team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{}, withTestProviderRegistry(WithConfigVersions(legacy.Register))...)
+	team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(), withTestProviderRegistry(WithConfigVersions(legacy.Register))...)
 	require.NoError(t, err)
 
 	agent, err := team.Agent("root")
@@ -853,7 +1026,7 @@ func TestInstructionExpansion(t *testing.T) {
 	agentSource, err := sources.Resolve("testdata/instruction-expansion.yaml", nil)
 	require.NoError(t, err)
 
-	team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	rootAgent, err := team.Agent("root")
@@ -889,7 +1062,8 @@ func TestAutoModelFallbackError(t *testing.T) {
 	// Use noEnvProvider to ensure no API keys are available,
 	// so DMR is the only fallback option.
 	runConfig := &config.RuntimeConfig{
-		EnvProviderForTests: &noEnvProvider{},
+		EnvProviderForTests:    &noEnvProvider{},
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 
 	_, err = Load(t.Context(), agentSource, runConfig, withTestProviderRegistry()...)
@@ -962,7 +1136,7 @@ func TestWithPromptFiles(t *testing.T) {
 				opts = append(opts, WithPromptFiles(tt.cliPromptFiles))
 			}
 
-			team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{}, withTestProviderRegistry(opts...)...)
+			team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(), withTestProviderRegistry(opts...)...)
 			require.NoError(t, err)
 
 			rootAgent, err := team.Agent("root")
@@ -993,7 +1167,7 @@ agents:
 	require.NoError(t, err)
 
 	// Load with CLI prompt files - should merge with config
-	team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{},
+	team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(),
 		withTestProviderRegistry(WithConfigVersions(legacy.Register), WithPromptFiles([]string{"cli-file.md"}))...)
 	require.NoError(t, err)
 
@@ -1026,7 +1200,7 @@ agents:
 	require.NoError(t, err)
 
 	// CLI specifies a file that's already in config - should deduplicate
-	team, err := Load(t.Context(), agentSource, &config.RuntimeConfig{},
+	team, err := Load(t.Context(), agentSource, offlineRuntimeConfig(),
 		withTestProviderRegistry(WithConfigVersions(legacy.Register), WithPromptFiles([]string{"AGENTS.md", "extra.md"}))...)
 	require.NoError(t, err)
 
@@ -1162,7 +1336,7 @@ agents:
 	require.NoError(t, os.WriteFile(configPath, []byte(configContent), 0o600))
 
 	source := config.NewFileSource(configPath)
-	runConfig := &config.RuntimeConfig{}
+	runConfig := offlineRuntimeConfig()
 	runConfig.WorkingDir = tmpDir
 
 	_, err := LoadWithConfig(t.Context(), source, runConfig, withTestProviderRegistry()...)
@@ -1187,7 +1361,7 @@ func TestLoadWithConfig_WithWorkingDirDoesNotLeak(t *testing.T) {
 
 	// Caller pins its own WorkingDir on the shared runConfig.
 	callerDir := t.TempDir()
-	runConfig := &config.RuntimeConfig{}
+	runConfig := offlineRuntimeConfig()
 	runConfig.WorkingDir = callerDir
 
 	// First load with a per-session override.
@@ -1250,7 +1424,7 @@ agents:
 	result, err := LoadWithConfig(
 		t.Context(),
 		config.NewBytesSource("overrides.yaml", data),
-		&config.RuntimeConfig{},
+		offlineRuntimeConfig(),
 		withTestProviderRegistry(WithModelOverrides([]string{
 			"serial=openai/replacement",
 			"parallel=openai/replacement",
@@ -1320,7 +1494,7 @@ func TestLoadRetainsAgentConfig(t *testing.T) {
         tools: [shell]
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("inspector.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("inspector.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	cfg, ok := team.AgentConfig("root")
@@ -1347,7 +1521,7 @@ func TestLoadPropagatesMaxToolResultTokens(t *testing.T) {
     max_tool_result_tokens: 512
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("cap.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("cap.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	agt, err := team.Agent("root")
@@ -1376,7 +1550,7 @@ func TestLoadPropagatesStructuredOutput(t *testing.T) {
         required: ["answer"]
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("so.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("so.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	agt, err := team.Agent("root")
@@ -1407,7 +1581,7 @@ func TestLoadRejectsUncompilableToolModeSchema(t *testing.T) {
             type: 42
 `)
 
-	_, err := Load(t.Context(), config.NewBytesSource("bad-schema.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	_, err := Load(t.Context(), config.NewBytesSource("bad-schema.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.ErrorContains(t, err, "agent root: structured_output")
 }
 
@@ -1465,7 +1639,7 @@ agents:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			loaded, err := Load(t.Context(), config.NewBytesSource("model.yaml", []byte(tt.yaml)),
-				&config.RuntimeConfig{}, withTestProviderRegistry()...)
+				offlineRuntimeConfig(), withTestProviderRegistry()...)
 			require.NoError(t, err)
 			root, err := loaded.Agent("root")
 			require.NoError(t, err)
@@ -1504,7 +1678,7 @@ agents:
     instruction: test
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("safety.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("safety.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	assert.Equal(t, latest.SafetyModeAutonomous, team.RuntimeSafety())
@@ -1558,7 +1732,7 @@ agents:
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Load(t.Context(), config.NewBytesSource("bad.yaml", []byte(tt.data)), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+			_, err := Load(t.Context(), config.NewBytesSource("bad.yaml", []byte(tt.data)), offlineRuntimeConfig(), withTestProviderRegistry()...)
 			require.ErrorContains(t, err, tt.wantErr)
 			require.ErrorContains(t, err, "strict, balanced, restricted, autonomous")
 		})
@@ -1590,8 +1764,9 @@ func TestLoadWithConfig_GlobalProviders(t *testing.T) {
     instruction: test
 `)
 		runConfig := &config.RuntimeConfig{
-			Config:              config.Config{Providers: globalProviders},
-			EnvProviderForTests: env,
+			Config:                 config.Config{Providers: globalProviders},
+			EnvProviderForTests:    env,
+			ModelsDevStoreOverride: testModelsDevStore(),
 		}
 
 		result, err := LoadWithConfig(t.Context(), config.NewBytesSource("global-providers.yaml", data), runConfig, withTestProviderRegistry()...)
@@ -1620,8 +1795,9 @@ func TestLoadWithConfig_GlobalProviders(t *testing.T) {
     instruction: test
 `)
 		runConfig := &config.RuntimeConfig{
-			Config:              config.Config{Providers: globalProviders},
-			EnvProviderForTests: env,
+			Config:                 config.Config{Providers: globalProviders},
+			EnvProviderForTests:    env,
+			ModelsDevStoreOverride: testModelsDevStore(),
 		}
 
 		result, err := LoadWithConfig(t.Context(), config.NewBytesSource("global-providers.yaml", data), runConfig,
@@ -1645,8 +1821,9 @@ func TestLoadWithConfig_GlobalProviders(t *testing.T) {
     instruction: test
 `)
 		runConfig := &config.RuntimeConfig{
-			Config:              config.Config{Providers: globalProviders},
-			EnvProviderForTests: &noEnvProvider{},
+			Config:                 config.Config{Providers: globalProviders},
+			EnvProviderForTests:    &noEnvProvider{},
+			ModelsDevStoreOverride: testModelsDevStore(),
 		}
 
 		_, err := LoadWithConfig(t.Context(), config.NewBytesSource("global-providers.yaml", data), runConfig, withTestProviderRegistry()...)
@@ -1670,8 +1847,9 @@ agents:
     instruction: test
 `)
 		runConfig := &config.RuntimeConfig{
-			Config:              config.Config{Providers: globalProviders},
-			EnvProviderForTests: env,
+			Config:                 config.Config{Providers: globalProviders},
+			EnvProviderForTests:    env,
+			ModelsDevStoreOverride: testModelsDevStore(),
 		}
 
 		result, err := LoadWithConfig(t.Context(), config.NewBytesSource("global-providers.yaml", data), runConfig, withTestProviderRegistry()...)
@@ -1696,6 +1874,7 @@ func TestLoadWithConfig_GlobalHooks(t *testing.T) {
 				SessionStart: []latest.HookDefinition{{Type: "command", Command: "global"}},
 			},
 		},
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 
 	team, err := Load(t.Context(), config.NewBytesSource("global-hooks.yaml", data), runConfig, withTestProviderRegistry()...)
@@ -1737,6 +1916,7 @@ func TestLoadWithConfig_MergesAgentGlobalAndCLIHooks(t *testing.T) {
 			HookSessionStart: []string{"cli"},
 			HookPreToolUse:   []string{"cli-pre"},
 		},
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 
 	team, err := Load(t.Context(), config.NewBytesSource("global-hooks.yaml", data), runConfig, withTestProviderRegistry()...)
@@ -1858,7 +2038,7 @@ agents:
 		}),
 	))
 
-	team, err := Load(t.Context(), config.NewBytesSource("transport-wrapper.yaml", data), &config.RuntimeConfig{}, opts...)
+	team, err := Load(t.Context(), config.NewBytesSource("transport-wrapper.yaml", data), offlineRuntimeConfig(), opts...)
 	require.NoError(t, err)
 
 	root, err := team.Agent("root")
@@ -1911,7 +2091,7 @@ func TestLoadWithConfig_WithWorkingDirIsConcurrencySafe(t *testing.T) {
 	})
 
 	callerDir := t.TempDir()
-	runConfig := &config.RuntimeConfig{}
+	runConfig := offlineRuntimeConfig()
 	runConfig.WorkingDir = callerDir
 
 	const loads = 8
@@ -1958,7 +2138,7 @@ func TestLoadWithConfig_SharedRuntimeConfigIsConcurrencySafe(t *testing.T) {
     model: openai/gpt-4o
     instruction: test
 `)
-	runConfig := &config.RuntimeConfig{}
+	runConfig := offlineRuntimeConfig()
 
 	const loads = 8
 	var wg sync.WaitGroup
@@ -2010,7 +2190,7 @@ func TestLoadCapturesEncryptedConfigFromSource(t *testing.T) {
 `)
 	src := encConfigSource{name: "agent.yaml", data: data, enc: "ENCRYPTED-FROM-HEADER"}
 
-	rc := &config.RuntimeConfig{}
+	rc := offlineRuntimeConfig()
 	result, err := LoadWithConfig(t.Context(), src, rc, withTestProviderRegistry()...)
 	require.NoError(t, err)
 	assert.Equal(t, "ENCRYPTED-FROM-HEADER", result.EncryptedConfig)
@@ -2033,10 +2213,58 @@ func TestLoadExplicitEncryptedConfigWins(t *testing.T) {
 `)
 	src := encConfigSource{name: "agent.yaml", data: data, enc: "FROM-HEADER"}
 
-	rc := &config.RuntimeConfig{}
+	rc := offlineRuntimeConfig()
 	rc.EncryptedConfig = "FROM-FLAG"
 
 	result, err := LoadWithConfig(t.Context(), src, rc, withTestProviderRegistry()...)
 	require.NoError(t, err)
 	assert.Equal(t, "FROM-FLAG", result.EncryptedConfig)
+}
+
+func TestLoadInvalidToonRegexReturnsError(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	_, err := Load(t.Context(), src, offlineRuntimeConfig(), withTestProviderRegistry()...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid toon regex")
+}
+
+func TestWithToonPreservesSingleResultWrapper(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	var calledSpec string
+	customWrap := func(inner tools.ToolSet, spec string) tools.ToolSet {
+		calledSpec = spec
+		return inner
+	}
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "shell.*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	opts := append(withTestProviderRegistry(), WithToon(customWrap))
+	_, err := Load(t.Context(), src, offlineRuntimeConfig(), opts...)
+	require.NoError(t, err)
+	assert.Equal(t, "shell.*", calledSpec)
+
+	optsNil := append(withTestProviderRegistry(), WithToon(nil))
+	_, err = Load(t.Context(), src, offlineRuntimeConfig(), optsNil...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "teamloader.WithToon")
 }

@@ -3,15 +3,24 @@
 package catalog
 
 import (
-	_ "embed"
+	"bytes"
+	"cmp"
+	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/modelsdev"
 )
+
+// DefaultPriority is used when a provider omits priority.
+const DefaultPriority = 1000
 
 // APIFlavor distinguishes first-party OpenAI endpoints from
 // OpenAI-compatible providers and multi-vendor gateways.
@@ -28,6 +37,14 @@ const (
 type Provider struct {
 	// Name is the canonical provider ID used in model references and catalog lookups.
 	Name string `json:"name"`
+	// DisplayName is the human-readable provider name used in generated docs.
+	// Defaults to Name when omitted.
+	DisplayName string `json:"display_name,omitempty"`
+	// DocsSlug overrides the docs/providers/<slug>/ directory name when it differs from Name.
+	DocsSlug string `json:"docs_slug,omitempty"`
+	// DocsCredentials overrides the credentials text rendered in generated docs
+	// when neither TokenEnvVars nor Hint describes the full authentication options.
+	DocsCredentials string `json:"docs_credentials,omitempty"`
 	// APIType selects the registered API implementation that serves this provider.
 	APIType string `json:"api_type"`
 	// APIFlavor classifies the provider's relationship to the OpenAI API.
@@ -48,28 +65,93 @@ type Provider struct {
 	MergeConsecutiveMessages bool `json:"merge_consecutive_messages,omitempty"`
 	// AutoResponses selects the Responses API for supported models unless api_type is explicit.
 	AutoResponses bool `json:"auto_responses,omitempty"`
-	// OpenAIVendor identifies genuine OpenAI model hosts, gating OpenAI-only wire fields.
-	// Speaking the OpenAI-compatible protocol alone does not qualify.
-	OpenAIVendor bool `json:"openai_vendor,omitempty"`
+	// UnsupportedInputModalities lists models.dev input modalities that requests to this
+	// provider cannot carry, such as video over Chat Completions; the model picker omits them.
+	UnsupportedInputModalities []string `json:"unsupported_input_modalities,omitempty"`
+	// ExcludedCatalogModels lists stale or invalid models.dev model IDs for this
+	// provider that model discovery omits because the provider API rejects them.
+	ExcludedCatalogModels []string `json:"excluded_catalog_models,omitempty"`
 	// Headers supplies default HTTP headers; user http_headers override them case-insensitively.
 	Headers map[string]string `json:"headers,omitempty"`
 	// QueryParams maps string-valued provider_opts keys to URL query parameter names.
 	QueryParams map[string]string `json:"query_params,omitempty"`
 	// Hint describes credential setup in automatic-selection errors; defaults to the token variable names.
 	Hint string `json:"hint,omitempty"`
+	// Priority controls auto-selection order (lower wins; 0 or omitted defaults to DefaultPriority).
+	Priority int `json:"priority,omitempty"`
+	// DefaultMaxTokens overrides the default output token budget (32000).
+	// A pointer to 0 explicitly omits max_tokens and leaves the limit to the provider API.
+	DefaultMaxTokens *int64 `json:"default_max_tokens,omitempty"`
+	// ModelsDevAbsent marks providers that are intentionally absent from models.dev.
+	ModelsDevAbsent bool `json:"models_dev_absent,omitempty"`
 }
 
-//go:embed providers.json
-var providersJSON []byte
+//go:embed providers/*.json
+var providerFiles embed.FS
 
 var orderedProviders = loadProviders()
 
+func effectivePriority(p Provider) int {
+	if p.Priority == 0 {
+		return DefaultPriority
+	}
+	return p.Priority
+}
+
 func loadProviders() []Provider {
-	var providers []Provider
-	if err := json.Unmarshal(providersJSON, &providers); err != nil {
+	providers, err := loadProvidersFromFS(providerFiles)
+	if err != nil {
 		panic(fmt.Errorf("decode embedded providers: %w", err))
 	}
 	return providers
+}
+
+func loadProvidersFromFS(fsys fs.FS) ([]Provider, error) {
+	entries, err := fs.ReadDir(fsys, "providers")
+	if err != nil {
+		return nil, fmt.Errorf("read providers dir: %w", err)
+	}
+
+	providers := make([]Provider, 0, len(entries))
+	seen := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := fs.ReadFile(fsys, path.Join("providers", entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", entry.Name(), err)
+		}
+
+		var p Provider
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&p); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", entry.Name(), err)
+		}
+		if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("decode %s: unexpected trailing content", entry.Name())
+		}
+		if p.Name == "" {
+			return nil, fmt.Errorf("%s: missing provider name", entry.Name())
+		}
+		if prev, dup := seen[p.Name]; dup {
+			return nil, fmt.Errorf("duplicate provider name %q in %s and %s", p.Name, prev, entry.Name())
+		}
+		if entry.Name() != p.Name+".json" {
+			return nil, fmt.Errorf("provider file %s does not match name %q", entry.Name(), p.Name)
+		}
+		seen[p.Name] = entry.Name()
+		providers = append(providers, p)
+	}
+
+	slices.SortFunc(providers, func(a, b Provider) int {
+		return cmp.Or(
+			cmp.Compare(effectivePriority(a), effectivePriority(b)),
+			cmp.Compare(a.Name, b.Name),
+		)
+	})
+	return providers, nil
 }
 
 // Providers indexes built-in providers by name. Callers must not modify it.
@@ -81,7 +163,7 @@ var Providers = func() map[string]Provider {
 	return providers
 }()
 
-// Ordered returns providers in JSON order, which determines selection priority.
+// Ordered returns providers in (priority, name) order, which determines selection priority.
 func Ordered() []Provider {
 	return orderedProviders
 }
@@ -136,6 +218,11 @@ func IsDefaultEndpoint(name, endpoint string) bool {
 	return endpoint == "" || strings.TrimRight(endpoint, "/") == strings.TrimRight(Lookup(name).BaseURL, "/")
 }
 
+// IsChatGPTLoginEndpoint reports whether a resolved endpoint can use the stored login.
+func IsChatGPTLoginEndpoint(endpoint string) bool {
+	return IsDefaultEndpoint("chatgpt", endpoint) || IsDefaultEndpoint("openai", endpoint)
+}
+
 // TokenKeys returns credential sources in priority order. Alternatives only apply
 // to the built-in token key, never to an explicitly overridden credential.
 func TokenKeys(name, tokenKey string) []string {
@@ -162,4 +249,10 @@ func IsKnownProvider(name string) bool {
 func IsCatalogProvider(name string) bool {
 	p, exists := Find(name)
 	return exists && !p.RequiresConfiguration
+}
+
+// IsCatalogModelExcluded reports whether modelID in models.dev is excluded
+// from discovery listings for providerName.
+func IsCatalogModelExcluded(providerName, modelID string) bool {
+	return slices.Contains(Lookup(providerName).ExcludedCatalogModels, modelID)
 }

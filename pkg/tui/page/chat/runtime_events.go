@@ -93,21 +93,18 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		if p.isSubSessionEvent(msg.SessionID) {
 			return true, nil
 		}
-		p.streamDepth = 0
-		p.agentStack = nil
-		p.msgCancel = nil
-		p.streamCancelled = false
-		p.contentIdentity.Finish(p.contentSession(msg.SessionID))
+		p.stream.recover()
+		p.run.clearCancel()
 		p.sidebar.ResetStreamTracking()
 		model, cleanup := p.messages.Update(msg)
 		p.messages = model.(messages.Model)
-		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.setWorking(false), p.setPendingResponse(false))
+		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.finishWorkTurn(), p.setPendingResponse(false))
 	case *runtime.StreamStoppedEvent:
 		return true, p.handleStreamStopped(msg)
 
 	// ===== Content Events =====
 	case *runtime.UserMessageEvent:
-		p.showStartupBanner = false
+		p.banner.dismiss()
 		p.consumePendingMessage(msg.Message)
 		return true, p.messages.ReplaceLoadingWithUser(msg.Message, msg.SessionPosition)
 
@@ -115,7 +112,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleAgentChoice(msg)
 
 	case *runtime.AgentChoiceReasoningResetEvent:
-		identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+		identity := p.stream.resolveContent(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 		return true, p.messages.ResetReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName)
 
 	case *runtime.AgentChoiceReasoningEvent:
@@ -125,6 +122,11 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleMessageAdded(msg)
 
 	case *runtime.ShellOutputEvent:
+		if msg.Done && p.run.finishShellCommand(msg.CommandID) {
+			if p.readyForNextTurn() {
+				return true, tea.Batch(p.handleShellCommand(msg), p.processNextQueuedMessage())
+			}
+		}
 		return true, p.handleShellCommand(msg)
 
 	// ===== Tool Events =====
@@ -163,7 +165,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 	case *runtime.AgentInfoEvent:
 		sidebarCmd := p.forwardToSidebar(msg)
 		if msg.WelcomeMessage != "" {
-			p.showStartupBanner = false
+			p.banner.dismiss()
 		}
 		p.messages.AddWelcomeMessage(msg.WelcomeMessage)
 		return true, sidebarCmd
@@ -208,7 +210,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		}
 		if msg.Status == "completed" {
 			noticeCmd := rootCompactionNotice(msg)
-			if p.streamDepth > 0 {
+			if p.stream.isActive() {
 				// Automatic compaction nested in a live stream (the threshold
 				// fires after StreamStarted): update presentation only.
 				// Clearing msgCancel/working/queue here would break Esc and
@@ -218,10 +220,10 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 			}
 			// Standalone /compact runs outside any stream (Summarize emits no
 			// StreamStarted): this terminal event cleans up the work state.
-			p.msgCancel = nil
+			p.run.clearCancel()
 			return true, tea.Batch(
 				sidebarCmd,
-				p.setWorking(false),
+				p.finishWorkTurn(),
 				p.setPendingResponse(false),
 				p.processNextQueuedMessage(),
 				p.messages.ScrollToBottom(),
@@ -349,14 +351,9 @@ func (p *chatPage) handleTokenUsage(msg *runtime.TokenUsageEvent) {
 
 func (p *chatPage) handleStreamStarted(msg *runtime.StreamStartedEvent) tea.Cmd {
 	slog.Debug("handleStreamStarted called", "agent", msg.AgentName, "session_id", msg.SessionID)
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
-	if p.contentSessionID == p.contentSession(msg.SessionID) {
+	if p.stream.start(p.contentSession(msg.SessionID), msg.StreamID, msg.AgentName, time.Now()) {
 		p.messages.BreakMessageGroup()
 	}
-	p.streamCancelled = false
-	p.streamDepth++
-	p.agentStack = append(p.agentStack, msg.AgentName)
-	p.streamStartTime = time.Now()
 	spinnerCmd := p.setWorking(true)
 	pendingCmd := p.setPendingResponse(true)
 	sidebarCmd := p.forwardToSidebar(msg)
@@ -374,19 +371,17 @@ func (p *chatPage) contentSession(sessionID string) string {
 
 // Content can interleave between parallel forks even when they use the same agent.
 func (p *chatPage) trackContentSession(sessionID string) {
-	sessionID = p.contentSession(sessionID)
-	if sessionID != p.contentSessionID {
+	if p.stream.trackContentSession(p.contentSession(sessionID)) {
 		p.messages.BreakMessageGroup()
-		p.contentSessionID = sessionID
 	}
 }
 
 func (p *chatPage) handleAgentChoice(msg *runtime.AgentChoiceEvent) tea.Cmd {
-	if p.streamCancelled {
+	if p.stream.isCancelled() {
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.stream.resolveContent(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	// Track that we've received assistant content
 	p.hasReceivedAssistantContent = true
 	// Clear pending response indicator - first chunk has arrived
@@ -398,11 +393,11 @@ func (p *chatPage) handleAgentChoice(msg *runtime.AgentChoiceEvent) tea.Cmd {
 }
 
 func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningEvent) tea.Cmd {
-	if p.streamCancelled {
+	if p.stream.isCancelled() {
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.stream.resolveContent(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	p.setPendingResponse(false)
 	activityCmd := p.sidebar.SetAgentActivity(msg.AgentName)
 	return tea.Batch(activityCmd, p.messages.AppendReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName, msg.Content))
@@ -414,17 +409,21 @@ func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningE
 // accepted (it closed the exact inverse hop of a recorded start) additionally
 // adds the delegation-return transition to the chat ("child returned control
 // to parent"); a stale stop — no matching hop — stays silent everywhere, and
-// a start adds nothing to the chat: the transfer_task tool call already
-// narrates the outbound direction. Boundaries arriving after the user
+// an accepted start records the compact-only outbound transition. In the
+// ordinary transcript the transfer_task tool already narrates it. Boundaries arriving after the user
 // cancelled the stream are dropped entirely: the delegation they belong to
 // was already torn down visually.
 func (p *chatPage) handleAgentSwitching(msg *runtime.AgentSwitchingEvent) tea.Cmd {
-	if p.streamCancelled {
+	if p.stream.isCancelled() {
 		return nil
 	}
 	res := p.sidebar.SetAgentSwitching(msg.Switching, msg.FromAgent, msg.ToAgent)
 	cmd := tea.Batch(res.Cmd, p.scheduleTransferTimers(res.Timers))
-	if msg.Switching || !res.Accepted {
+	if !res.Accepted {
+		return cmd
+	}
+	if msg.Switching {
+		p.messages.AddAgentDelegation(msg.FromAgent, msg.ToAgent)
 		return cmd
 	}
 	returnCmd := p.messages.AddAgentReturn(msg.FromAgent, msg.ToAgent)
@@ -438,20 +437,21 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 		"reason", msg.Reason,
 		"should_exit", p.app != nil && p.app.ShouldExitAfterFirstResponse(),
 		"has_content", p.hasReceivedAssistantContent,
-		"stream_depth", p.streamDepth)
+		"stream_depth", p.stream.depth)
 
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
-	if p.contentSessionID == p.contentSession(msg.SessionID) {
-		p.messages.BreakMessageGroup()
+	sessionID := p.contentSession(msg.SessionID)
+	res := p.stream.stop(sessionID, msg.StreamID, time.Now())
+	if !res.handled {
+		return nil
 	}
-	if p.streamDepth > 0 {
-		p.streamDepth--
-		// Keep agentStack in sync: only pop when there was a depth to decrement,
-		// so spurious/duplicate StreamStopped events at depth 0 cannot cause
-		// the two slices to diverge.
-		if n := len(p.agentStack); n > 0 {
-			p.agentStack = p.agentStack[:n-1]
-		}
+	var completeCmd tea.Cmd
+	if res.sessionFinished {
+		completeCmd = p.messages.CompleteSession(sessionID)
+	} else if len(res.replies) > 0 {
+		completeCmd = p.messages.CompleteStreamReplies(sessionID, res.replies)
+	}
+	if res.breakGroup {
+		p.messages.BreakMessageGroup()
 	}
 
 	sidebarCmd := p.forwardToSidebar(msg)
@@ -463,31 +463,26 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 	// Also clear the now-stale "parent → child" labeled spinner and
 	// replace it with a plain parent spinner so the UI reflects the
 	// updated delegation state.
-	if p.streamDepth > 0 {
+	if res.nested {
 		p.setPendingResponse(false)
-		return tea.Batch(p.messages.ScrollToBottom(), sidebarCmd, p.setPendingResponse(true))
+		return tea.Batch(completeCmd, p.messages.ScrollToBottom(), sidebarCmd, p.setPendingResponse(true))
 	}
 
 	// Outermost stream stopped — fully clean up. This is the exact-content
 	// boundary for the active root response; nested stops leave the parent's
 	// deferred tail intact until the parent itself stops or the user re-enters it.
-	if p.onRunFinish != nil {
-		p.onRunFinish(msg.Reason)
-	}
+	p.run.finish(msg.Reason)
 	finalizeCmd := p.messages.FinalizeStream()
 	// Only play the success sound when the stream completed normally.
 	// Errors already trigger a failure sound via ErrorEvent, and
 	// user-initiated cancels don't warrant a chime.
 	if userconfig.Get().GetSound() && isSuccessfulStop(msg.Reason) {
-		duration := time.Since(p.streamStartTime)
 		threshold := time.Duration(userconfig.Get().GetSoundThreshold()) * time.Second
-		if duration >= threshold {
+		if res.duration >= threshold {
 			sound.Play(p.ctx(), sound.Success)
 		}
 	}
-	p.msgCancel = nil
-	p.streamCancelled = false
-	spinnerCmd := p.setWorking(false)
+	spinnerCmd := p.finishWorkTurn()
 	p.setPendingResponse(false)
 	queueCmd := p.processNextQueuedMessage()
 
@@ -503,7 +498,7 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 		}))
 	}
 
-	return tea.Batch(finalizeCmd, p.messages.ScrollToBottom(), spinnerCmd, sidebarCmd, queueCmd, exitCmd)
+	return tea.Batch(completeCmd, finalizeCmd, p.messages.ScrollToBottom(), spinnerCmd, sidebarCmd, queueCmd, exitCmd)
 }
 
 // handlePartialToolCall processes partial tool call events by rendering each
@@ -658,7 +653,7 @@ func isSuccessfulStop(reason string) bool {
 // Entry routes can arrive after a replacement has been accepted (msgCancel set)
 // but before its StreamStarted clears the previous stream's cancellation flag.
 func (p *chatPage) routeCancelled() bool {
-	return p.streamCancelled && p.msgCancel == nil
+	return p.stream.isCancelled() && !p.run.hasCancel()
 }
 
 // routeSummary is the one-line, task-free description of a routing transition.

@@ -1,0 +1,13 @@
+{
+  "name": "togetherai",
+  "display_name": "Together AI",
+  "docs_slug": "together",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://api.together.xyz/v1",
+  "default_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "token_env_vars": [
+    "TOGETHER_API_KEY"
+  ],
+  "priority": 400
+}

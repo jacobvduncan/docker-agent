@@ -373,8 +373,7 @@ func hasEventType(t *testing.T, events []Event, target Event) bool {
 	return false
 }
 
-// assertEventsEqual compares two event slices, ignoring timestamps.
-// Timestamps are inherently non-deterministic in tests.
+// assertEventsEqual compares events with nondeterministic fields normalized.
 func assertEventsEqual(t *testing.T, expected, actual []Event) {
 	t.Helper()
 
@@ -389,7 +388,17 @@ func assertEventsEqual(t *testing.T, expected, actual []Event) {
 		clearTimestamps(expected[i])
 		clearTimestamps(actual[i])
 
-		// IDs are random; compare chunk content while requiring identified streams.
+		// Stream IDs are generated per run and covered by the lifecycle tests.
+		if expectedType == actualType {
+			want := reflect.ValueOf(expected[i]).Elem().FieldByName("StreamID")
+			if want.IsValid() {
+				got := reflect.ValueOf(actual[i]).Elem().FieldByName("StreamID")
+				require.NotEmpty(t, got.String())
+				want.SetString(got.String())
+			}
+		}
+
+		// IDs are random; compare chunk content while requiring identified messages.
 		switch e := actual[i].(type) {
 		case *AgentChoiceEvent:
 			require.NotEmpty(t, e.MessageID)
@@ -436,6 +445,16 @@ func mockTurnInfo(sessionID string) *AgentInfoEvent {
 	return &AgentInfoEvent{Type: "agent_info", SessionID: sessionID, AgentName: "root", Model: "test/mock-model", AgentContext: newAgentContext("root")}
 }
 
+func initialUserMessageEvent(t *testing.T, sess *session.Session, content string) Event {
+	t.Helper()
+	messages := sess.GetAllMessages()
+	require.NotEmpty(t, messages)
+	event := UserMessage(content, sess.ID, nil, 0).(*UserMessageEvent)
+	event.MessageID = messages[0].Message.MessageID
+	require.NotEmpty(t, event.MessageID)
+	return event
+}
+
 func TestSimple(t *testing.T) {
 	t.Parallel()
 
@@ -459,13 +478,13 @@ func TestSimple(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
 		AgentChoice("root", sess.ID, "Hello"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 3, OutputTokens: 2},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -501,7 +520,7 @@ func TestMultipleContentChunks(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Please greet me", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Please greet me"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -511,7 +530,7 @@ func TestMultipleContentChunks(t *testing.T) {
 		AgentChoice("root", sess.ID, "are "),
 		AgentChoice("root", sess.ID, "you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 8, OutputTokens: 12},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -545,7 +564,7 @@ func TestWithReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -553,7 +572,7 @@ func TestWithReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should respond politely."),
 		AgentChoice("root", sess.ID, "Hello, how can I help you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 10, OutputTokens: 15},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -588,7 +607,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi there", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi there"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -597,7 +616,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should be friendly"),
 		AgentChoice("root", sess.ID, " How can I help you today?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 15, OutputTokens: 20},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -631,21 +650,195 @@ func TestToolCallSequence(t *testing.T) {
 func TestRunStreamIncrementsActiveRootStreamsBeforeReturning(t *testing.T) {
 	t.Parallel()
 
-	release := make(chan struct{})
-	prov := &activeRootBlockingProvider{id: "test/mock-model", release: release}
-	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
-	require.NoError(t, err)
+	t.Run("cancelled", func(t *testing.T) {
+		t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	events := rt.RunStream(ctx, session.New(session.WithUserMessage("block")))
-	assert.Equal(t, int32(1), rt.activeRootStreams.Load())
+		for range 50 {
+			release := make(chan struct{})
+			prov := &activeRootBlockingProvider{id: "test/mock-model", release: release}
+			root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+			require.NoError(t, err)
 
-	cancel()
-	for range events {
+			var recallWoke bool
+			rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+				recallWoke = true
+				return true
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			events := rt.RunStream(ctx, session.New(session.WithUserMessage("block")))
+			require.Equal(t, int32(1), rt.activeRootStreams.Load())
+
+			cancel()
+			for range events {
+			}
+			require.Equal(t, int32(0), rt.activeRootStreams.Load())
+			require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "done"}))
+			require.True(t, recallWoke, "recall right after stream close must wake recallHandler")
+			close(release)
+		}
+	})
+
+	t.Run("normal_completion", func(t *testing.T) {
+		t.Parallel()
+
+		for range 50 {
+			stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+			prov := &mockProvider{id: "test/mock-model", stream: stream}
+			root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+			require.NoError(t, err)
+
+			events := rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+			for range events {
+			}
+			require.Equal(t, int32(0), rt.activeRootStreams.Load())
+		}
+	})
+
+	t.Run("early_exit", func(t *testing.T) {
+		t.Parallel()
+
+		prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+		root := agent.New("root", "You are a test agent",
+			agent.WithModel(prov),
+			agent.WithToolSets(newStubToolSet(nil, nil, errors.New("tools unavailable"))),
+		)
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+		require.NoError(t, err)
+
+		events := rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+
+	t.Run("sub_session_ignored", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+		prov := &mockProvider{id: "test/mock-model", stream: stream}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+		require.NoError(t, err)
+
+		child := session.New(session.WithUserMessage("sub"))
+		child.ParentID = "parent-session"
+		events := rt.RunStream(t.Context(), child)
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+
+	t.Run("startup_panic_does_not_leak", func(t *testing.T) {
+		t.Parallel()
+
+		prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		store := panickingUpdateSessionStore{Store: session.NewInMemorySessionStore()}
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store))
+		require.NoError(t, err)
+
+		var recallWoke bool
+		rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+			recallWoke = true
+			return true
+		})
+
+		assert.PanicsWithValue(t, "update session boom", func() {
+			rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		})
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+		require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "after panic"}))
+		require.True(t, recallWoke, "recall after startup panic must wake recallHandler")
+	})
+
+	t.Run("recall_steers_during_startup_persist", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+		prov := &mockProvider{id: "test/mock-model", stream: stream}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		store := &blockingUpdateSessionStore{
+			Store:   session.NewInMemorySessionStore(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store))
+		require.NoError(t, err)
+
+		var recallWoke atomic.Bool
+		rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+			recallWoke.Store(true)
+			return true
+		})
+
+		eventsCh := make(chan (<-chan Event), 1)
+		go func() {
+			eventsCh <- rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		}()
+		t.Cleanup(func() {
+			store.unblock()
+		})
+
+		select {
+		case <-store.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for UpdateSession to start")
+		}
+
+		require.Equal(t, int32(1), rt.activeRootStreams.Load())
+		require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "during startup"}))
+		assert.False(t, recallWoke.Load(), "recall during startup must steer instead of invoking recallHandler")
+
+		got, ok := rt.steerQueue.Dequeue(t.Context())
+		require.True(t, ok, "recall during startup must enqueue onto steerQueue")
+		assert.Equal(t, QueuedMessage{Content: "during startup", Recall: true}, got)
+
+		store.unblock()
+
+		var events <-chan Event
+		select {
+		case events = <-eventsCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for RunStream to return")
+		}
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+}
+
+type panickingUpdateSessionStore struct {
+	session.Store
+}
+
+func (panickingUpdateSessionStore) UpdateSession(context.Context, *session.Session) error {
+	panic("update session boom")
+}
+
+type blockingUpdateSessionStore struct {
+	session.Store
+
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *blockingUpdateSessionStore) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *blockingUpdateSessionStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	s.enterOnce.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	assert.Equal(t, int32(0), rt.activeRootStreams.Load())
-	close(release)
+	return s.Store.UpdateSession(ctx, sess)
 }
 
 func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
@@ -659,13 +852,30 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 		return true
 	})
 
-	recall := QueuedMessage{Content: "job finished"}
-	require.NoError(t, rt.recall(t.Context(), recall))
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
 	assert.False(t, handlerCalled)
 
 	got, ok := rt.steerQueue.Dequeue(t.Context())
 	require.True(t, ok)
-	assert.Equal(t, recall, got)
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+}
+
+func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
+	t.Parallel()
+
+	rt := &LocalRuntime{steerQueue: NewInMemoryMessageQueue(1)}
+	var got QueuedMessage
+	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		got = msg
+		return true
+	})
+
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+
+	ctx := WithRecall(t.Context(), true)
+	assert.True(t, IsRecall(ctx))
+	assert.False(t, IsRecall(WithRecall(ctx, false)))
 }
 
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
@@ -710,6 +920,8 @@ func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
 		}
 	}
 	assert.True(t, sawRecall, "recall message should be emitted as a steered user message")
+	msgs := sess.GetAllMessages()
+	assert.True(t, msgs[len(msgs)-1].Message.Recall, "steered recall must keep its provenance in the session")
 }
 
 // TestXMLToolCallFallback verifies that <tool_call> blocks in text content
@@ -1140,11 +1352,11 @@ func TestGetTools_WarningHandling(t *testing.T) {
 			sessionSpan := trace.SpanFromContext(t.Context())
 
 			// First call
-			tools1, err := rt.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
+			tools1, err := rt.toolsets.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
 			require.NoError(t, err)
 			require.Len(t, tools1, tt.wantToolCount)
 
-			rt.emitAgentWarnings(root, NewChannelSink(events))
+			rt.toolsets.emitAgentWarnings(root, NewChannelSink(events))
 			evs := collectEvents(events)
 			require.Equal(t, tt.wantWarning, hasWarningEvent(evs), "warning event mismatch on first call")
 		})
@@ -2033,7 +2245,7 @@ func TestConfigureToolsetHandlers_ReachesThroughCodeModeWrapper(t *testing.T) {
 	require.NoError(t, err)
 
 	events := make(chan Event, 8)
-	rt.configureToolsetHandlers(root)
+	rt.toolsets.configureHandlers(root)
 	close(events)
 	for range events {
 	}
@@ -2066,7 +2278,7 @@ func TestEmitAgentWarnings_OnlyEmitsFailures(t *testing.T) {
 	root.AddToolWarning("toolset_a start failed: connection refused")
 
 	var emitted []*WarningEvent
-	rt.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
 		if w, ok := e.(*WarningEvent); ok {
 			emitted = append(emitted, w)
 		}
@@ -2094,7 +2306,7 @@ func TestEmitAgentWarnings_NoEventsWhenQueueEmpty(t *testing.T) {
 	require.NoError(t, err)
 
 	var emitted int
-	rt.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
 	assert.Zero(t, emitted, "empty warnings queue must produce zero events")
 }
 
@@ -2827,7 +3039,7 @@ func TestTransferTaskRejectsNonSubAgent(t *testing.T) {
 		},
 	}
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.IsError, "transfer to non-sub-agent should return an error result")
@@ -2867,7 +3079,7 @@ func TestTransferTaskAllowsSubAgent(t *testing.T) {
 		},
 	}
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.IsError, "transfer to valid sub-agent should succeed")
@@ -2915,7 +3127,7 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 
 	// runForwarding returns an error because the child emitted an ErrorEvent,
 	// but only *after* persisting the sub-session.
-	_, err = rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	_, err = rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.Error(t, err, "transfer should surface the sub-session error to the caller")
 
 	// The parent session must now hold a sub-session item — without the fix
@@ -2936,9 +3148,8 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	// unconditionally so the TUI's streamDepth counter stays balanced and
 	// the user sees the error context.
 	//
-	// SubSessionCompletedEvent must fire: the persistence pipeline
-	// (PersistenceObserver) writes the sub-session to the store on this
-	// event; without it the store never learns the sub-session existed.
+	// SubSessionCompletedEvent must fire so consumers learn the sub-session
+	// completed.
 	close(evts)
 	var sawSubSessionCompleted, sawErrorEvent bool
 	for ev := range evts {
@@ -2952,7 +3163,7 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	assert.True(t, sawErrorEvent,
 		"ErrorEvent must be forwarded to the parent sink to keep TUI streamDepth balanced")
 	assert.True(t, sawSubSessionCompleted,
-		"SubSessionCompletedEvent must fire on the error path so observers persist the sub-session")
+		"SubSessionCompletedEvent must fire on the error path")
 }
 
 // TestDenyOverridesYoloMode verifies that Deny permissions take precedence over the yolo flag.
@@ -3564,7 +3775,7 @@ func TestSkillSubSessionTools_ScopesAndInjects(t *testing.T) {
 		session.WithExtraToolSets([]tools.ToolSet{newStubToolSet(nil, []tools.Tool{extraTool}, nil)}),
 	)
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 
 	names := toolNames(result)
 	// read_file kept (allow-listed), shell/write_file filtered out, fetch injected.
@@ -3585,7 +3796,7 @@ func TestSkillSubSessionTools_NoOpForOrdinarySession(t *testing.T) {
 	inherited := []tools.Tool{{Name: "read_file"}, {Name: "shell"}}
 	sess := session.New()
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 	assert.Equal(t, inherited, result)
 }
 
@@ -4486,10 +4697,10 @@ func TestDrainAndEmitSteered_MultipleMessages(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	// Enqueue three plain-text steer messages before draining.
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "first"}))
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "second"}))
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "third"}))
+	// Enqueue three plain-text steer messages with distinct IDs before draining.
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-1", Content: "first"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-2", Content: "second"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-3", Content: "third"}))
 
 	sess := session.New()
 	events := make(chan Event, 16)
@@ -4513,17 +4724,20 @@ func TestDrainAndEmitSteered_MultipleMessages(t *testing.T) {
 	assert.Equal(t, "second\n", userMsgs[1])
 	assert.Equal(t, "third", userMsgs[2])
 
-	// The UserMessageEvent contents must mirror the session messages.
+	// The UserMessageEvent contents and handoff IDs must mirror the drained messages.
 	var eventMsgs []string
+	var eventIDs []string
 	for ev := range events {
 		if ue, ok := ev.(*UserMessageEvent); ok {
 			eventMsgs = append(eventMsgs, ue.Message)
+			eventIDs = append(eventIDs, ue.QueuedMessageID)
 		}
 	}
 	require.Len(t, eventMsgs, 3)
 	assert.Equal(t, "first\n", eventMsgs[0])
 	assert.Equal(t, "second\n", eventMsgs[1])
 	assert.Equal(t, "third", eventMsgs[2])
+	assert.Equal(t, []string{"steer-1", "steer-2", "steer-3"}, eventIDs)
 }
 
 // TestDrainAndEmitSteered_MultiContent verifies that the "\n" separator is
@@ -4619,8 +4833,8 @@ func TestPostToolHookReceivesToolResult(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{
@@ -4673,8 +4887,8 @@ func TestPostToolHookEmitsLifecycleEvents(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{
@@ -4762,7 +4976,7 @@ func TestElicitationHandler_Interactive_NoChannel(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		require.Equal(t, 1, rt.elicitationWaiters.count(),
+		require.Equal(t, 1, rt.elicitation.waiters.count(),
 			"elicitationHandler must register a waiter even though the bridge has no channel")
 
 		require.NoError(t, rt.ResumeElicitation(t.Context(), tools.ElicitationActionAccept, map[string]any{"ok": true}, ""))
@@ -5272,4 +5486,16 @@ func TestEmptyTurnWarning(t *testing.T) {
 		got := emptyTurnWarning(res, true, "test/model", chat.FinishReasonNull)
 		assert.Contains(t, got, "empty response")
 	})
+}
+
+func TestUpdateSessionTitleBeforeFirstTurn(t *testing.T) {
+	t.Parallel()
+	store := session.NewInMemorySessionStore()
+	rt := &LocalRuntime{sessionStore: store}
+	sess := session.New()
+	require.NoError(t, rt.UpdateSessionTitle(t.Context(), sess, "New task"))
+	got, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, session.TitleState{Title: "New task", Source: session.TitleSourceManual, Version: 1}, got.TitleState())
+	assert.Equal(t, got.TitleState(), sess.TitleState())
 }

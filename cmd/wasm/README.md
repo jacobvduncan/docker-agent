@@ -110,6 +110,7 @@ task build-wasm-small  # writes cmd/wasm/web/docker-agent.wasm
 | `${...}` | JavaScript | `${env.NAME}` and bound `${name}` placeholders; any other expression stays as text |
 | `code_mode_tools` | yes | no |
 | Builtin hooks | see *Limits* | the same, without `add_context` |
+| `fetch` of non-UTF-8 text | converted to UTF-8 | returned as is |
 | Config versions | all | the current one |
 | models.dev catalog | embedded | none: context limits, costs and capabilities are unknown |
 
@@ -449,9 +450,9 @@ documents is rejected when the session is created.
   `mcp_catalog` and `background_agents` need a process, a filesystem, a
   socket or the host environment and are not registered.
 - **RAG**: all `type: rag` toolsets in a no-RAG build (see *Optional RAG*).
-  When enabled, a strategy `database` (nothing persists), `chunking.code_aware`
-  (tree-sitter needs cgo) and `respect_vcs: true` (no checkout) are
-  rejected; `docs` never reach the filesystem.
+  When enabled, a strategy `database` (nothing persists) and
+  `respect_vcs: true` (no checkout) are rejected; `docs` never reach the
+  filesystem. `chunking.code_aware` is supported via pure-Go `go/ast` chunking.
 - **Hooks**: `type: command` and the builtins that read files or run git.
 - **Local files**: `add_prompt_files`, `cache.path`, `skills`, `memory.path`,
   non-HTTP `openapi.url`.

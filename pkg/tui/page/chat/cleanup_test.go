@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
+	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -65,18 +66,18 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				} else {
 					p.processMessage(messages.SendMsg{Content: "pause this run"})
 				}
-				defer p.msgCancel()
+				defer p.run.msgCancel()
 				runCtx := <-rt.started
 				synctest.Wait()
 				require.NoError(t, runCtx.Err())
 				_, _ = p.handleSendMsg(messages.SendMsg{Content: "must not start", Queue: true})
-				require.Len(t, p.messageQueue, 1)
+				require.Len(t, p.queue.queued, 1)
 
 				Cleanup(p)
 				Cleanup(p)
 				require.ErrorIs(t, runCtx.Err(), context.Canceled)
 				require.ErrorIs(t, p.inputScope.ctx.Err(), context.Canceled)
-				require.Nil(t, p.msgCancel)
+				require.Nil(t, p.run.msgCancel)
 				synctest.Wait()
 
 				select {
@@ -87,8 +88,8 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				require.True(t, streamGuard.TryLock(), "App forwarding must release turn ownership after draining")
 				streamGuard.Unlock()
 				assert.Equal(t, 1, rt.calls, "teardown must not launch queued work")
-				assert.Equal(t, []queuedMessage{{content: "must not start", order: 1}}, p.messageQueue)
-				assert.False(t, p.streamCancelled, "teardown must not invoke the UI cancellation handler")
+				assert.Equal(t, []queuedMessage{{content: "must not start", order: 1}}, p.queue.queued)
+				assert.False(t, p.stream.cancelled, "teardown must not invoke the UI cancellation handler")
 			})
 		})
 	}
@@ -106,7 +107,7 @@ func TestCleanupIdleAndRepeated(t *testing.T) {
 	Cleanup(nil)
 
 	require.ErrorIs(t, pageCtx.Err(), context.Canceled)
-	assert.Nil(t, p.msgCancel)
+	assert.Nil(t, p.run.msgCancel)
 	assert.NoError(t, t.Context().Err())
 }
 
@@ -127,6 +128,14 @@ func (r *delayedForegroundRuntime) CurrentAgentSkillsToolset() *skillstool.ToolS
 	return r.skillset
 }
 
+func (r *delayedForegroundRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
+	return "", nil
+}
+
+func (r *delayedForegroundRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
+	return nil, nil
+}
+
 func TestProcessMessageCapturesRunCancel(t *testing.T) {
 	t.Parallel()
 
@@ -143,14 +152,14 @@ func TestProcessMessageCapturesRunCancel(t *testing.T) {
 				p := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess)).(*chatPage)
 				defer Cleanup(p)
 				p.processMessage(messages.SendMsg{Content: "/work"})
-				defer p.msgCancel()
+				defer p.run.msgCancel()
 				<-rt.resolving
 
 				Cleanup(p)
 				// Simulate another turn replacing the page's cancel slot before dispatch.
 				replacementCtx, replacementCancel := context.WithCancel(t.Context())
 				defer replacementCancel()
-				p.msgCancel = replacementCancel
+				p.run.msgCancel = replacementCancel
 				close(rt.release)
 				synctest.Wait()
 

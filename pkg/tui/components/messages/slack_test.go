@@ -3,6 +3,7 @@ package messages
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,33 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/types"
 )
+
+type slackScheduler struct {
+	now   time.Time
+	extra time.Duration
+}
+
+func (s *slackScheduler) Now() time.Time { return s.now }
+func (s *slackScheduler) Tick(d time.Duration, makeMsg func(time.Time) tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		s.now = s.now.Add(d + s.extra)
+		return makeMsg(s.now)
+	}
+}
+
+func tickSlack(t *testing.T, m *model) {
+	t.Helper()
+	sub := m.ar.Subscribe()
+	defer sub.Stop()
+	cmd := sub.Start()
+	if cmd == nil {
+		cmd = m.ar.Continue()
+	}
+	require.NotNil(t, cmd)
+	tick, ok := m.ar.Accept(cmd().(animation.TickMsg))
+	require.True(t, ok)
+	_, _ = m.Update(tick)
+}
 
 // shrinkingView is a layout.Model whose rendered height can be changed
 // between renders, simulating content shrinkage (e.g. tools fading out
@@ -55,7 +83,7 @@ func TestBottomSlackCappedOnLargeShrinkage(t *testing.T) {
 	// Initial render: content fits the auto-scroll path; no slack.
 	m.View()
 	require.Equal(t, 30, m.totalHeight)
-	require.Equal(t, 0, m.bottomSlack)
+	require.Equal(t, 0, m.slack.lines)
 
 	// Simulate a large shrinkage (e.g. multiple tools fading out at once)
 	// and re-render. Without the cap, slack would absorb all 25 lines and
@@ -66,7 +94,7 @@ func TestBottomSlackCappedOnLargeShrinkage(t *testing.T) {
 
 	require.Equal(t, 5, m.totalHeight)
 	maxSlack := m.maxBottomSlack()
-	assert.LessOrEqual(t, m.bottomSlack, maxSlack,
+	assert.LessOrEqual(t, m.slack.lines, maxSlack,
 		"slack must be capped to keep the viewport from being mostly empty")
 }
 
@@ -74,40 +102,61 @@ func TestBottomSlackDecaysOnAnimationTick(t *testing.T) {
 	t.Parallel()
 
 	sessionState := &service.SessionState{}
-	m := NewScrollableView(animation.NewRuntime(), 80, 24, sessionState).(*model)
+	m := NewScrollableView(animation.NewRuntimeWithScheduler(&slackScheduler{now: time.Unix(1, 0)}), 80, 24, sessionState).(*model)
 	m.SetSize(80, 24)
 
 	addShrinkingView(m, 10)
 	m.View()
 
 	// Pretend a previous shrinkage left some slack behind.
-	m.bottomSlack = 3
+	m.slack.lines = 3
 
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 2, m.bottomSlack, "tick should decay slack by one line")
+	tickSlack(t, m)
+	assert.Equal(t, 2, m.slack.lines, "tick should decay slack by one line")
 
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 1, m.bottomSlack)
+	tickSlack(t, m)
+	assert.Equal(t, 1, m.slack.lines)
 
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 0, m.bottomSlack, "slack should reach zero after enough ticks")
+	tickSlack(t, m)
+	assert.Equal(t, 0, m.slack.lines, "slack should reach zero after enough ticks")
 
 	// Further ticks must not produce negative slack.
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 0, m.bottomSlack)
+	tickSlack(t, m)
+	assert.Equal(t, 0, m.slack.lines)
+}
+
+func TestBottomSlackDecayUsesElapsedTime(t *testing.T) {
+	t.Parallel()
+	row := animation.TranscriptSlackRowDuration
+	for _, gaps := range [][]time.Duration{{row / 2, row + row/2 + 1}, {2 * row}} {
+		clock := &slackScheduler{now: time.Unix(1, 0)}
+		m := NewScrollableView(animation.NewRuntimeWithScheduler(clock), 80, 24, &service.SessionState{}).(*model)
+		addShrinkingView(m, 10)
+		m.View()
+		m.AdjustBottomSlack(4)
+		for _, gap := range gaps {
+			clock.extra = gap - animation.TickRate
+			tickSlack(t, m)
+		}
+		assert.Equal(t, 2, m.slack.lines)
+		clock.extra = time.Hour
+		tickSlack(t, m)
+		assert.Zero(t, m.slack.lines)
+		assert.False(t, m.slack.sub.IsActive())
+	}
 }
 
 func TestBottomSlackAnimationSubscribesWhileDecaying(t *testing.T) {
 	t.Parallel()
 
 	sessionState := &service.SessionState{}
-	m := NewScrollableView(animation.NewRuntime(), 80, 24, sessionState).(*model)
+	m := NewScrollableView(animation.NewRuntimeWithScheduler(&slackScheduler{now: time.Unix(1, 0)}), 80, 24, sessionState).(*model)
 	m.SetSize(80, 24)
 
 	addShrinkingView(m, 10)
 	m.View()
 
-	require.False(t, m.slackAnimationSub.IsActive(),
+	require.False(t, m.slack.sub.IsActive(),
 		"no slack means no animation subscription")
 
 	// Slack > 0: a tick should subscribe so further ticks keep firing
@@ -115,16 +164,16 @@ func TestBottomSlackAnimationSubscribesWhileDecaying(t *testing.T) {
 	// subscription state — the global tick command from Subscription.Start
 	// is non-nil only for the first global subscriber, which is racy when
 	// tests touching the animation coordinator run in parallel.
-	m.bottomSlack = 2
-	m.Update(animation.TickMsg{})
-	assert.True(t, m.slackAnimationSub.IsActive(),
+	m.slack.lines = 2
+	tickSlack(t, m)
+	assert.True(t, m.slack.sub.IsActive(),
 		"subscription should be active while slack > 0")
 
 	// Once slack hits zero, the subscription must release the global tick.
-	m.Update(animation.TickMsg{})
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 0, m.bottomSlack)
-	assert.False(t, m.slackAnimationSub.IsActive(),
+	tickSlack(t, m)
+	tickSlack(t, m)
+	assert.Equal(t, 0, m.slack.lines)
+	assert.False(t, m.slack.sub.IsActive(),
 		"subscription should be released once slack reaches zero")
 }
 
@@ -198,7 +247,7 @@ func TestBottomSlackIsZeroWhenUserHasScrolledAway(t *testing.T) {
 	m.invalidateAllItems()
 	m.View()
 
-	assert.Equal(t, 0, m.bottomSlack,
+	assert.Equal(t, 0, m.slack.lines,
 		"slack must remain zero when the user scrolled away from the bottom")
 }
 
@@ -206,25 +255,25 @@ func TestBottomSlackDecayPausesWhenUserScrollsAway(t *testing.T) {
 	t.Parallel()
 
 	sessionState := &service.SessionState{}
-	m := NewScrollableView(animation.NewRuntime(), 80, 24, sessionState).(*model)
+	m := NewScrollableView(animation.NewRuntimeWithScheduler(&slackScheduler{now: time.Unix(1, 0)}), 80, 24, sessionState).(*model)
 	m.SetSize(80, 24)
 
 	addShrinkingView(m, 10)
 	m.View()
 
 	// Pretend a previous shrinkage left some slack while auto-following.
-	m.bottomSlack = 3
+	m.slack.lines = 3
 
 	// First tick decays one line as expected.
-	m.Update(animation.TickMsg{})
-	require.Equal(t, 2, m.bottomSlack)
+	tickSlack(t, m)
+	require.Equal(t, 2, m.slack.lines)
 
 	// User scrolls away mid-decay. updateScrollState resets slack to zero
 	// for the userHasScrolled path; the next tick should leave it there
 	// and not produce a negative value.
 	m.userHasScrolled = true
-	m.Update(animation.TickMsg{})
-	assert.Equal(t, 0, m.bottomSlack,
+	tickSlack(t, m)
+	assert.Equal(t, 0, m.slack.lines,
 		"slack must drop to zero (not be decayed below it) once the user scrolls away")
 }
 
@@ -239,17 +288,17 @@ func TestAdjustBottomSlackRespectsCapAndFloor(t *testing.T) {
 
 	// Adding more than the cap must clamp to the cap.
 	m.AdjustBottomSlack(100)
-	assert.Equal(t, maxSlack, m.bottomSlack,
+	assert.Equal(t, maxSlack, m.slack.lines,
 		"AdjustBottomSlack must clamp positive deltas to maxBottomSlack")
 
 	// Subtracting below zero must clamp to zero.
 	m.AdjustBottomSlack(-100)
-	assert.Equal(t, 0, m.bottomSlack,
+	assert.Equal(t, 0, m.slack.lines,
 		"AdjustBottomSlack must clamp negative deltas at zero")
 
 	// Zero delta is a no-op.
-	m.bottomSlack = 2
+	m.slack.lines = 2
 	m.AdjustBottomSlack(0)
-	assert.Equal(t, 2, m.bottomSlack,
+	assert.Equal(t, 2, m.slack.lines,
 		"AdjustBottomSlack(0) must leave slack unchanged")
 }

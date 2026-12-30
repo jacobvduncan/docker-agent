@@ -27,15 +27,10 @@ type Run struct {
 // process is running was cut off; the store cannot tell which those are when
 // processes share it.
 type RunStore interface {
-	// BeginRun records a new run of the session, replacing the record of
-	// any earlier one, and stores what the run starts from in the same
-	// write: the session itself, and its conversation. A session whose
-	// conversation the store holds nothing of is stored whole, with
-	// whatever conversation it was given; one it holds already gets input
-	// added, which is the run's prompt and the last message of sess, if the
-	// run has one. The usage of side requests is no part of a conversation:
-	// a store that holds only that of a session holds nothing of its
-	// conversation.
+	// BeginRun records a new run and stores its starting conversation in
+	// the same write. On a new session it saves the whole conversation;
+	// otherwise, only a prompt that is not already stored is appended.
+	// Side-request usage does not count toward the conversation.
 	BeginRun(ctx context.Context, sess *Session, input *Message, checkpoint []byte) error
 	// SaveRun replaces the run's checkpoint, which then stands for the
 	// transcript as it is stored now. The run has made progress: its crash
@@ -46,7 +41,14 @@ type RunStore interface {
 	// finished and is removed, except what is not the run's to redo: the
 	// usage of a side request that was paid for in the meantime stays. A
 	// run that was not suspended counts one more crash.
-	ResumeRun(ctx context.Context, sessionID string) (Run, error)
+	//
+	// check, if not nil, is given the run as it would be returned, before
+	// anything is removed. An error from it is returned, wrapped or as it is,
+	// and leaves the run and its session exactly as they were: check, count
+	// and cut are one atomic step. check must not use the store, which may
+	// be locked while it runs. It is not called for a session without a run,
+	// which is ErrNotFound.
+	ResumeRun(ctx context.Context, sessionID string, check func(Run) error) (Run, error)
 	// SuspendRun marks the run as stopped on purpose.
 	SuspendRun(ctx context.Context, sessionID string) error
 	// EndRun removes the record of a run that is over.
@@ -87,7 +89,15 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 		}
 		items, stored = sess.MessagesSnapshot(), 0
 	case input != nil:
-		items = []Item{NewMessageItem(input)}
+		var existing int64
+		if promptID, rowID := input.userMessageKey(); promptID != "" || rowID != 0 {
+			if err := tx.QueryRowContext(ctx, storedUserMessage, sess.ID, rowID, promptID).Scan(&existing); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("finding the run's prompt: %w", err)
+			}
+		}
+		if existing == 0 {
+			items = []Item{NewMessageItem(input)}
+		}
 	}
 	for i, item := range items {
 		if err := s.addItemTx(ctx, tx, sess.ID, stored+i, item); err != nil {
@@ -114,7 +124,7 @@ func (s *SQLiteSessionStore) SaveRun(ctx context.Context, sessionID string, chec
 	return requireRow(result)
 }
 
-func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string) (Run, error) {
+func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string, check func(Run) error) (Run, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, fmt.Errorf("resume run: %w", err)
@@ -135,6 +145,11 @@ func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string) (R
 		return Run{}, fmt.Errorf("resuming run: %w", err)
 	}
 	run.Checkpoint = []byte(checkpoint)
+	if check != nil {
+		if err := check(run); err != nil {
+			return Run{}, err
+		}
+	}
 
 	// Sub-sessions hang off the items that are about to go.
 	cut, err := subSessionsFrom(ctx, tx, sessionID, items)

@@ -89,6 +89,8 @@ $ docker agent run agent.yaml --session -2
 - **A relative offset** (`-1`, `-2`, …): sessions are ordered by **creation time**, newest first — `-1` is the most recently *created* session, `-2` the one created before it, and so on. This is creation order, not last-used order: resuming an older session with `--session <id>` does not make it the new `-1`; the next `-1` still resolves to whichever session was created most recently. A relative offset that has no matching session (for example `-1` with an empty database) is an error.
 - **An explicit ID**: if a session with that ID already exists, it is resumed. If it doesn't exist yet, docker agent **creates it with that ID** instead of failing. This lets a supervisor (for example a board or a script) choose a session ID up front and reuse it across runs — the first run creates the session, later runs resume it.
 
+A resumed session uses the limits of the current agent file (`max_iterations`, `max_consecutive_tool_calls`, `max_old_tool_call_tokens`, `max_tool_result_tokens`), not those it started with.
+
 ## Read-Only Sessions
 
 Add `--session-read-only` to open a session for viewing without sending new messages — useful for reviewing a past conversation without accidentally continuing it:
@@ -131,7 +133,9 @@ Reporting and `--resume-instance` are deliberately bounded and fail closed:
 
 ## Session Titles
 
-Docker Agent auto-generates a short title for each session from your first message, using a one-shot call to the agent's own model. Point that call at a smaller, cheaper model instead with `title_model` on a model definition:
+Docker Agent auto-generates a short title for each session from your first message using a one-shot call to the agent's model (with `title_model` if configured). For direct model providers, an automatically generated title may be refined once after 3 user turns using bounded plain text from the current title, original request, and recent user/assistant turns (excluding tool outputs, schemas, and messages tools deliver back to the agent, such as background job completions, which also do not count as user turns); if the title is still accurate, it stays unchanged. Automatic generation and refinement are capped at 3 total attempts (up to 6 model calls across fallbacks), persisted across reloads. External coding harnesses generate an initial title only and skip automatic refinement.
+
+Manually configured or edited titles (including titles set via `POST /api/sessions`, `PATCH /api/sessions/:id/title`, `/title <name>`, sidebar inline editing, or existing non-empty legacy session titles) are fixed and never overwritten by automatic generation or refinement, including in-flight background jobs. Point automatic title calls at a smaller, cheaper model with `title_model` on a model definition:
 
 ```yaml
 # examples/title_model.yaml
@@ -152,7 +156,7 @@ agents:
     instruction: You are a helpful assistant.
 ```
 
-When `title_model` is omitted, title generation reuses the agent's own model. Set or regenerate a title from inside the TUI with `/title` (see [Session Title Editing](../tui/index.md#session-title-editing)) — regenerating sends every user message in the session so far, not just the first — or generate one from the command line without starting a session at all:
+When `title_model` is omitted, title generation reuses the agent's own model. Set or regenerate a title from inside the TUI with `/title` (see [Session Title Editing](../tui/index.md#session-title-editing)) — manual regeneration uses a bounded summary of user messages and marks the resulting title as manually owned so later automatic refinement does not overwrite it — or generate one from the command line without starting a session at all:
 
 ```bash
 $ docker agent debug title agent.yaml "How do I configure a fallback model?"

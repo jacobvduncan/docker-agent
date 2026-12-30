@@ -77,6 +77,8 @@ type Worktree struct {
 	// BaseCommit is the commit the worktree's branch was created at. It is
 	// used to detect commits added during the session (see [Status]).
 	BaseCommit string
+	// KeepBranch makes [Worktree.Remove] keep the branch.
+	KeepBranch bool
 	// Warnings reports files that could not be copied into the worktree.
 	Warnings []string
 }
@@ -160,7 +162,7 @@ func WithRoot(dir string) CreateOption {
 func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Worktree, error) {
 	cfg := resolveCreateConfig(opts)
 
-	root, err := repoRoot(ctx, dir)
+	root, commonDir, err := repoPaths(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +183,8 @@ func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Workt
 	// The branch start-point: a user-chosen base ref, or the current HEAD.
 	// `git worktree add -b <branch> <dest> [<start-point>]` omits the
 	// start-point when none was requested, preserving the default behaviour.
-	addArgs := []string{"worktree", "add", "-b", branch, dest}
+	// --no-track: with a remote base as upstream, `git push` could target it.
+	addArgs := []string{"worktree", "add", "--no-track", "-b", branch, dest}
 	if cfg.base != "" {
 		if err := fetchBase(ctx, root, cfg.base); err != nil {
 			return nil, err
@@ -189,10 +192,6 @@ func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Workt
 		addArgs = append(addArgs, cfg.base)
 	}
 
-	commonDir, err := repoCommonDir(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
 	unlockAdds, err := lockAdds(ctx, commonDir)
 	if err != nil {
 		return nil, fmt.Errorf("creating git worktree: %w", err)
@@ -236,7 +235,7 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 		return nil, err
 	}
 
-	root, err := repoRoot(ctx, dir)
+	root, commonDir, err := repoPaths(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -254,10 +253,6 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 	// Create the worktree first (detached at HEAD), then let gh check out the
 	// PR head into it. gh resolves the PR's head branch, adds a fork remote
 	// when needed, and sets upstream tracking so pushes return to the PR.
-	commonDir, err := repoCommonDir(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
 	unlockAdds, err := lockAdds(ctx, commonDir)
 	if err != nil {
 		return nil, fmt.Errorf("creating git worktree: %w", err)
@@ -279,7 +274,8 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 		return nil, fmt.Errorf("resolving pull request branch: %w", err)
 	}
 
-	wt := &Worktree{Dir: dest, Branch: branch, Name: name, SourceDir: root}
+	// The user may have had the branch, with unpushed commits, before this run.
+	wt := &Worktree{Dir: dest, Branch: branch, Name: name, SourceDir: root, KeepBranch: true}
 	if head, err := gitOutput(ctx, dest, "rev-parse", "HEAD"); err == nil {
 		wt.BaseCommit = head
 	}
@@ -318,7 +314,9 @@ func parsePRRef(ref string) (int, error) {
 // Status inspects the worktree and reports whether it holds uncommitted
 // changes, untracked files, or commits added since creation.
 func (wt *Worktree) Status(ctx context.Context) (Status, error) {
-	out, err := gitOutput(ctx, wt.Dir, "status", "--porcelain")
+	// The user's git settings can hide new files and submodule edits. Unlike
+	// --untracked-files, -c also applies inside submodules.
+	out, err := gitOutput(ctx, wt.Dir, "-c", "status.showUntrackedFiles=normal", "status", "--porcelain", "--ignore-submodules=none")
 	if err != nil {
 		return Status{}, fmt.Errorf("inspecting worktree: %w", err)
 	}
@@ -338,20 +336,30 @@ func (wt *Worktree) Status(ctx context.Context) (Status, error) {
 	// HEAD moving away from the recorded branch point means the session
 	// committed something. When BaseCommit is empty (worktree created in a
 	// repo without commits) any resolvable HEAD counts as new work.
-	if head, err := gitOutput(ctx, wt.Dir, "rev-parse", "HEAD"); err == nil {
-		st.NewCommits = head != wt.BaseCommit
+	refs := []string{"HEAD"}
+	if !wt.KeepBranch {
+		// Remove deletes this branch too, and HEAD may have left it.
+		refs = append(refs, "refs/heads/"+wt.Branch)
+	}
+	for _, ref := range refs {
+		if commit, err := gitOutput(ctx, wt.Dir, "rev-parse", "--verify", ref); err == nil && commit != wt.BaseCommit {
+			st.NewCommits = true
+		}
 	}
 
 	return st, nil
 }
 
 // Remove deletes the worktree's directory and its branch, discarding any
-// uncommitted changes, untracked files, and commits. Callers decide when
-// removal is appropriate (e.g. only for worktrees they created, never
-// pre-existing ones).
+// uncommitted changes, untracked files, and commits. With KeepBranch, the
+// branch and its commits stay. Callers decide when removal is appropriate
+// (e.g. only for worktrees they created, never pre-existing ones).
 func (wt *Worktree) Remove(ctx context.Context) error {
 	if err := git(ctx, wt.SourceDir, "worktree", "remove", "--force", wt.Dir); err != nil {
 		return fmt.Errorf("removing git worktree: %w", err)
+	}
+	if wt.KeepBranch {
+		return nil
 	}
 	// The branch can only be deleted once the worktree no longer occupies it;
 	// -D discards unmerged commits, which is the intended "remove and forget".
@@ -380,6 +388,37 @@ func validateName(name string) error {
 		return fmt.Errorf("%w: %q must be a single path segment", ErrInvalidName, name)
 	}
 	return nil
+}
+
+// repoPaths returns both the worktree root and the canonical common git
+// directory key in a single git invocation, falling back to separate
+// repoRoot / repoCommonDir probes when older git echoes --path-format=absolute.
+func repoPaths(ctx context.Context, dir string) (root, commonDir string, err error) {
+	out, err := gitOutput(ctx, dir, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", ctxErr
+		}
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", "", ErrNotGitRepository
+		}
+		return "", "", err
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) == 2 {
+		if abs, ok := absoluteCommonDir(lines[1]); ok {
+			return filepath.Clean(strings.TrimSpace(lines[0])), commonDirKey(abs), nil
+		}
+	}
+	root, err = repoRoot(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	commonDir, err = repoCommonDir(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	return root, commonDir, nil
 }
 
 // repoRoot returns the worktree root of the git repository containing dir,

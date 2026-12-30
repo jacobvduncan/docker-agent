@@ -3,6 +3,7 @@ package acp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -36,14 +38,18 @@ type Agent struct {
 	sessionStore session.Store
 	sessions     map[string]*Session
 
-	conn              *acp.AgentSideConnection
-	clientFS          acp.FileSystemCapabilities
-	clientTerminal    bool
-	clientElicitation acp.ElicitationCapabilities
-	elicitationConn   *acp.AgentSideConnection
-	team              *team.Team // Initialization validation only; sessions load their own teams.
-	loadTeam          func(context.Context, string) (*teamloader.LoadResult, error)
-	loadGate          chan struct{}
+	conn                      *acp.AgentSideConnection
+	boundedWriter             *boundedWriter
+	compactionTeardownTimeout time.Duration
+	clientFS                  acp.FileSystemCapabilities
+	clientTerminal            bool
+	clientElicitation         acp.ElicitationCapabilities
+	clientNotices             bool
+	clientCompaction          bool
+	elicitationConn           *acp.AgentSideConnection
+	team                      *team.Team // Initialization validation only; sessions load their own teams.
+	loadTeam                  func(context.Context, string) (*teamloader.LoadResult, error)
+	loadGate                  chan struct{}
 
 	mu                sync.Mutex
 	stopped           bool
@@ -86,8 +92,10 @@ type Session struct {
 	lastConfig      *sessionConfiguration
 	modelSelections map[string]modelSelection
 
-	mu        sync.Mutex
-	commandMu sync.Mutex
+	mu                sync.Mutex
+	commandMu         sync.Mutex
+	commandGeneration uint64
+	titleOrder        session.TitleOrder
 
 	turns       chan struct{}
 	cancel      context.CancelFunc
@@ -329,7 +337,14 @@ func NewAgent(agentSource config.Source, runConfig *config.RuntimeConfig, sessio
 
 // SetAgentConnection sets the ACP connection.
 func (a *Agent) SetAgentConnection(conn *acp.AgentSideConnection) {
+	a.setAgentConnection(conn, nil)
+}
+
+func (a *Agent) setAgentConnection(conn *acp.AgentSideConnection, bw *boundedWriter) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.conn = conn
+	a.boundedWriter = bw
 	a.elicitationConn = nil
 }
 
@@ -376,6 +391,8 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 	if caps := params.ClientCapabilities.Elicitation; caps != nil {
 		a.clientElicitation = *caps
 	}
+	a.clientNotices = params.ClientCapabilities.Session != nil && params.ClientCapabilities.Session.Notices != nil
+	a.clientCompaction = params.ClientCapabilities.Session != nil && params.ClientCapabilities.Session.Compaction != nil
 	a.initialized = true
 	a.authBlocked = err != nil
 	if loadResult != nil {
@@ -412,7 +429,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 				Sse:  true,
 			},
 		},
-		Meta: map[string]any{steeringCapabilityKey: map[string]any{"supported": true}},
+		Meta: acp.Meta{steeringCapabilityKey: json.RawMessage(`{"supported":true}`)},
 	}, nil
 }
 
@@ -491,7 +508,8 @@ func (a *Agent) newRuntime(ctx context.Context, sessionID, workingDir string, se
 }
 
 // registerSessionIfAbsent transfers ownership only if this session wins registration.
-func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle) (*Session, bool, error) {
+// Only the winner's opts are applied: the loser may hold the same session object.
+func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle, opts ...session.Opt) (*Session, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.stopped {
@@ -511,6 +529,9 @@ func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, l
 	}
 	if existing, ok := a.sessions[acpSess.id]; ok {
 		return existing, false, nil
+	}
+	for _, opt := range opts {
+		opt(acpSess.sess)
 	}
 	a.sessions[acpSess.id] = acpSess
 	a.owned[acpSess] = struct{}{}
@@ -568,10 +589,7 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 	if err := ctx.Err(); err != nil {
 		return acp.NewSessionResponse{}, err
 	}
-	sess.MaxIterations = defaultAgent.MaxIterations()
-	sess.MaxConsecutiveToolCalls = defaultAgent.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = defaultAgent.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = defaultAgent.MaxToolResultTokens()
+	session.WithAgentLimits(defaultAgent)(sess)
 	sess.SetTitle("ACP Session " + sess.ID)
 
 	if err := a.sessionStore.AddSession(ctx, sess); err != nil {
@@ -593,6 +611,9 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 		return acp.NewSessionResponse{}, session.ErrAlreadyExists
 	}
 
+	if writer, ok := ctx.Value(sessionCommandOrderKey{}).(*sessionCommandOrderWriter); ok {
+		writer.deferForNewSession(acp.SessionId(sess.ID))
+	}
 	a.refreshCommands(ctx, acpSess)
 	return acp.NewSessionResponse{SessionId: acp.SessionId(sess.ID), ConfigOptions: configuration.Options, Modes: configuration.Modes}, nil
 }
@@ -649,7 +670,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
-	additionalDirs, err := resolveAdditionalDirectories(params.AdditionalDirectories)
+	additionalDirs, err := validateAdditionalDirectories(params.AdditionalDirectories)
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
@@ -674,11 +695,12 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}
 		return fmt.Errorf("failed to load session %s: %w", sid, err)
 	}
-	if err := validateResumeWorkingDir(sess.WorkingDir, workingDir); err != nil {
+	resolvedAdditionalDirs, err := resolveResumeWorkspace(sess.WorkingDir, workingDir, additionalDirs)
+	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
 
-	acpSess, _, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
+	acpSess, defaultAgent, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
 	stored := false
 	defer func() {
 		if !stored && acpSess != nil {
@@ -692,24 +714,33 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	}
 
 	overrides, _ := sess.ModelStateSnapshot()
-	for name, ref := range overrides {
-		if err := acpSess.rt.SetAgentModel(ctx, name, ref); err != nil {
-			if authErr := a.modelAuthenticationError(ctx, acpSess, ref); authErr != nil {
-				return authErr
+	if len(overrides) > 0 {
+		ms, ok := acpSess.rt.(runtime.ModelSwitcher)
+		for name, ref := range overrides {
+			var setErr error
+			if !ok {
+				setErr = runtime.ErrUnsupported
+			} else {
+				setErr = ms.SetAgentModel(ctx, name, ref)
 			}
-			return fmt.Errorf("restoring model override for %s: %w", name, err)
+			if setErr != nil {
+				if authErr := a.modelAuthenticationError(ctx, acpSess, ref); authErr != nil {
+					return authErr
+				}
+				return fmt.Errorf("restoring model override for %s: %w", name, setErr)
+			}
+			selected, _ := acpSess.team.Agent(name)
+			value := "current"
+			if _, ok := acpSess.configModels[ref]; ok {
+				value = "model:" + ref
+			}
+			acpSess.rememberModelSelection(name, value, "", selected.SnapshotModelOverride())
 		}
-		selected, _ := acpSess.team.Agent(name)
-		value := "current"
-		if _, ok := acpSess.configModels[ref]; ok {
-			value = "model:" + ref
-		}
-		acpSess.rememberModelSelection(name, value, "", selected.SnapshotModelOverride())
 	}
 	acpSess.id = sid
 	acpSess.sess = sess
 	acpSess.workingDir = sess.WorkingDir
-	acpSess.additionalDirs = additionalDirs
+	acpSess.additionalDirs = resolvedAdditionalDirs
 	var release func()
 	if replay {
 		acpSess.mu.Lock()
@@ -725,7 +756,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}()
 	}
 	*configuration = acpSess.configuration(ctx)
-	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle)
+	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle, session.WithAgentLimits(defaultAgent))
 	if err != nil {
 		return err
 	}
@@ -856,6 +887,110 @@ func (a *Agent) runTurn(acpSess *Session, turn *activeTurn, input turnInput) (re
 	return acp.PromptResponse{StopReason: stopReason}, nil
 }
 
+func (a *Agent) compactionTeardownBudget() time.Duration {
+	if a.compactionTeardownTimeout > 0 {
+		return a.compactionTeardownTimeout
+	}
+	return 2 * time.Second
+}
+
+func (a *Agent) supportsClientCompaction() bool {
+	supported, _ := a.compactionSink()
+	return supported
+}
+
+func (a *Agent) compactionSink() (bool, *boundedWriter) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.clientCompaction && a.conn != nil, a.boundedWriter
+}
+
+func compactionCompletedUpdate(id string) acp.SessionUpdate {
+	return acp.SessionUpdate{
+		CompactionUpdate: &acp.SessionCompactionUpdate{
+			SessionUpdate: "compaction_update",
+			CompactionId:  acp.CompactionId(id),
+			Status:        acp.CompactionStatusCompleted,
+		},
+	}
+}
+
+func (a *Agent) emitCompactionCompleted(ctx context.Context, sid, compactionID string) error {
+	if compactionID == "" {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	supported, bw := a.compactionSink()
+	if !supported {
+		return nil
+	}
+	if bw != nil && ctx.Done() != nil {
+		deadline, hasDeadline := ctx.Deadline()
+		defer bw.registerGuard(compactionID, ctx.Done(), deadline)()
+		var finished atomic.Bool
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				if finished.Load() {
+					return
+				}
+				if !hasDeadline {
+					// Give an in-flight ordinary frame the teardown budget to finish
+					// before failing the connection, so turn cancellation can still
+					// deliver the marker in teardown on the same connection.
+					timer := time.NewTimer(a.compactionTeardownBudget())
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+						bw.interruptWaiting(compactionID, stopWatch, &finished, context.DeadlineExceeded)
+					case <-stopWatch:
+					}
+					return
+				}
+				bw.interruptWaiting(compactionID, stopWatch, &finished, ctx.Err())
+			case <-stopWatch:
+			}
+		}()
+		err := a.sendUpdate(ctx, sid, compactionCompletedUpdate(compactionID))
+		finished.Store(true)
+		close(stopWatch)
+		<-watchDone
+		return err
+	}
+	return a.sendUpdate(ctx, sid, compactionCompletedUpdate(compactionID))
+}
+
+func (a *Agent) runBoundedTeardown(ctx context.Context, fn func() error) error {
+	supported, bw := a.compactionSink()
+	if !supported || bw == nil || ctx.Done() == nil {
+		return fn()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var finished atomic.Bool
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			bw.interruptUntilDone(stopWatch, &finished, ctx.Err())
+		case <-stopWatch:
+		}
+	}()
+	err := fn()
+	finished.Store(true)
+	close(stopWatch)
+	<-watchDone
+	return err
+}
+
 // sendUpdate sends a session update notification to the ACP client.
 func (a *Agent) sendUpdate(ctx context.Context, sessionID string, update acp.SessionUpdate) error {
 	switch {
@@ -883,20 +1018,53 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 	}
 
 	a.refreshConfiguration(ctx, acpSess)
-	runCtx, cancel := context.WithCancel(ctx)
-	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var toolCalls toolCallTracker
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, terminalRefBinderKey{}, &terminalRefBinder{
+		agent:   a,
+		session: acpSess,
+		tracker: &toolCalls,
+	}))
+	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var messages liveMessages
+	var pendingCompactions []string
+	retainCompaction := func(event runtime.Event) {
+		if e, ok := event.(*runtime.SessionSummaryEvent); ok && e.SessionID == acpSess.sess.ID && e.CompactionID != "" {
+			pendingCompactions = append(pendingCompactions, e.CompactionID)
+		}
+	}
 	// Cancel before draining; final tool updates must precede the prompt response.
 	defer func() {
 		cancel()
 		for event := range eventsChan {
 			acpSess.retainUsage(event)
 			toolCalls.retainResult(event)
+			retainCompaction(event)
 		}
-		cleanupCtx, stopCleanup := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		hasPendingCompactions := len(pendingCompactions) > 0 && a.supportsClientCompaction()
+		cleanupBudget := 2 * time.Second
+		if hasPendingCompactions {
+			cleanupBudget = a.compactionTeardownBudget()
+		}
+		cleanupCtx, stopCleanup := context.WithTimeout(context.WithoutCancel(ctx), cleanupBudget)
 		defer stopCleanup()
-		updateErr := toolCalls.interrupt(cleanupCtx, a, acpSess)
+		var updateErr error
+		if hasPendingCompactions {
+			updateErr = a.runBoundedTeardown(cleanupCtx, func() error {
+				return toolCalls.interrupt(cleanupCtx, a, acpSess)
+			})
+		} else {
+			updateErr = toolCalls.interrupt(cleanupCtx, a, acpSess)
+		}
+		if len(pendingCompactions) > 0 {
+			compactionCtx, stopCompaction := context.WithTimeout(context.WithoutCancel(ctx), a.compactionTeardownBudget())
+			defer stopCompaction()
+			for _, id := range pendingCompactions {
+				if err := a.emitCompactionCompleted(compactionCtx, acpSess.id, id); err != nil {
+					slog.DebugContext(compactionCtx, "Failed to emit committed compaction marker during teardown", "session_id", acpSess.id, "error", err)
+					break
+				}
+			}
+		}
 		if ctx.Err() == nil {
 			a.refreshConfiguration(ctx, acpSess)
 		}
@@ -913,6 +1081,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 		}
 		if ctx.Err() != nil {
 			toolCalls.retainResult(event)
+			retainCompaction(event)
 			return "", ctx.Err()
 		}
 
@@ -941,13 +1110,18 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 				return "", err
 			}
 			rejected, err := a.handleToolCallConfirmation(ctx, acpSess, e, state.id)
-			state.rejected = rejected
+			toolCalls.setRejected(e.AgentName, e.ToolCall.ID, rejected)
 			if err != nil {
 				return "", err
 			}
 
 		case *runtime.ToolCallEvent:
 			if _, err := toolCalls.report(ctx, a, acpSess, e.AgentName, e.ToolCall, e.ToolDefinition, acp.ToolCallStatusInProgress); err != nil {
+				return "", err
+			}
+
+		case *runtime.ToolCallOutputEvent:
+			if err := toolCalls.output(ctx, a, acpSess, e); err != nil {
 				return "", err
 			}
 
@@ -970,15 +1144,30 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.WarningEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(fmt.Sprintf("\nWarning: %s\n", e.Message))); err != nil {
+			if err := a.sendWarning(ctx, acpSess.id, e.Message, fmt.Sprintf("\nWarning: %s\n", e.Message)); err != nil {
 				return "", err
 			}
 
 		case *runtime.SessionTitleEvent:
+			if strings.TrimSpace(e.Title) == "" {
+				continue
+			}
+			acpSess.mu.Lock()
+			if acpSess.titleOrder == (session.TitleOrder{}) && acpSess.sess != nil {
+				st := acpSess.sess.TitleState()
+				if st.Title != "" {
+					acpSess.titleOrder = session.TitleOrder{Version: st.Version, Source: st.Source, Title: st.Title}
+				}
+			}
+			accepted := acpSess.titleOrder.Accept(e.Title, e.Version, e.Source)
+			acpSess.mu.Unlock()
+			if !accepted {
+				continue
+			}
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",
-					Title:         &e.Title,
+					Title:         acp.PatchSet(e.Title),
 				},
 			}); err != nil {
 				return "", err
@@ -986,6 +1175,17 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 
 		case *runtime.AgentInfoEvent:
 			a.refreshCommands(ctx, acpSess)
+
+		case *runtime.SessionSummaryEvent:
+			if e.SessionID == acpSess.sess.ID && e.CompactionID != "" {
+				if err := a.emitCompactionCompleted(ctx, acpSess.id, e.CompactionID); err != nil {
+					if ctx.Err() != nil {
+						pendingCompactions = append(pendingCompactions, e.CompactionID)
+						return "", ctx.Err()
+					}
+					return "", err
+				}
+			}
 
 		case *runtime.TokenUsageEvent:
 			if usage != nil {
@@ -995,9 +1195,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.ModelFallbackEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(
-				fmt.Sprintf("\nModel %s failed, falling back to %s (%s)\n", e.FailedModel, e.FallbackModel, e.Reason),
-			)); err != nil {
+			if err := a.sendModelFallback(ctx, acpSess.id, e); err != nil {
 				return "", err
 			}
 
@@ -1078,9 +1276,9 @@ func (a *Agent) handleMaxIterationsReached(ctx context.Context, acpSess *Session
 		SessionId: acp.SessionId(acpSess.id),
 		ToolCall: acp.ToolCallUpdate{
 			ToolCallId: "max_iterations",
-			Title:      &title,
-			Kind:       acp.Ptr(acp.ToolKindExecute),
-			Status:     acp.Ptr(acp.ToolCallStatusPending),
+			Title:      acp.PatchSet(title),
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Status:     acp.PatchSet(acp.ToolCallStatusPending),
 		},
 		Options: []acp.PermissionOption{
 			{
@@ -1169,7 +1367,7 @@ func (s *Session) pathRoots(fallbackWorkingDir string) (string, []string) {
 		roots = append(roots, workingDir)
 	}
 	roots = append(roots, additionalDirs...)
-	return workingDir, dedupePaths(roots)
+	return workingDir, roots
 }
 
 func dedupePaths(paths []string) []string {
@@ -1216,7 +1414,7 @@ func validateWorkingDir(workingDir string) error {
 	return nil
 }
 
-func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+func validateAdditionalDirectories(dirs []string) ([]string, error) {
 	resolved := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		dir = strings.TrimSpace(dir)
@@ -1234,6 +1432,14 @@ func resolveAdditionalDirectories(dirs []string) ([]string, error) {
 			return nil, fmt.Errorf("invalid additional directory %q: %w", dir, err)
 		}
 		resolved = append(resolved, absDir)
+	}
+	return resolved, nil
+}
+
+func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+	resolved, err := validateAdditionalDirectories(dirs)
+	if err != nil {
+		return nil, err
 	}
 	return dedupePaths(resolved), nil
 }

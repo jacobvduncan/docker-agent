@@ -82,7 +82,7 @@ func TestFallbackPricing(t *testing.T) {
 				WithTelemetry(rec), WithModelStore(store), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxCost: 100}))
 			require.NoError(t, err)
 			var captured *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-pricing",
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-pricing",
 				func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 					snapshot := *in
 					captured = &snapshot
@@ -133,6 +133,8 @@ func TestFallbackPricing(t *testing.T) {
 				require.NotNil(t, message)
 				assert.Equal(t, wantID, message.Model)
 				assert.InDelta(t, tc.wantCost, message.Cost, 1e-9)
+				assert.Equal(t, tc.unpriced, message.Unpriced)
+				assert.Equal(t, tc.unpriced, sess.HasUnpricedUsage())
 				require.NotNil(t, usage)
 				assert.Equal(t, wantID, usage.Model)
 				assert.InDelta(t, tc.wantCost, usage.Cost, 1e-9)

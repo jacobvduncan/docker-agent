@@ -151,6 +151,63 @@ Shared interfaces and events remain in `pkg/runtime` (`runtime.Runtime`,
 those types; local execution does not import remote transport. There are no
 compatibility re-exports of remote clients or constructors in `pkg/runtime`.
 
+## Optional Runtime Capabilities
+
+`runtime.Runtime` covers core execution and session methods. Optional
+capabilities live on focused interfaces in `pkg/runtime` so wrappers and custom
+or test runtimes only implement what they support:
+
+| Interface | Methods | Implemented by |
+| --- | --- | --- |
+| `runtime.ModelSwitcher` | `SetAgentModel`, `AvailableModels`, `SupportsModelSwitching` | `*runtime.LocalRuntime`, `*remote.Runtime` |
+| `runtime.ThinkingLevelController` | `CycleAgentThinkingLevel`, `SetAgentThinkingLevel` | `*runtime.LocalRuntime` |
+| `runtime.MCPPromptRunner` | `CurrentMCPPrompts`, `ExecuteMCPPrompt` | `*runtime.LocalRuntime`, `*remote.Runtime` |
+| `runtime.ToolsetManager` | `CurrentAgentToolsetStatuses`, `RestartToolset` | `*runtime.LocalRuntime`, `*remote.Runtime` |
+| `runtime.PauseController` | `TogglePause` | `*runtime.LocalRuntime`, `*remote.Runtime` |
+
+Local-only capabilities (`SkillsRuntime`, `TitleGeneratorProvider`,
+`PermissionsProvider`, `ToolsChangedSubscriber`, `ElicitationRequestSubscriber`,
+and `MCPApps`) follow the same pattern.
+
+> [!WARNING]
+> **Migration note: calling and forwarding moved `runtime.Runtime` methods**
+>
+> Direct calls to the moved methods on a `runtime.Runtime` value — including
+> `chat.Runtime().SetAgentModel(...)` — no longer compile. Type-assert the
+> capability interface before calling it and handle the unsupported case
+> (typically returning `runtime.ErrUnsupported` or falling back):
+>
+> ```go
+> rt := chat.Runtime()
+> if ms, ok := rt.(runtime.ModelSwitcher); ok && ms.SupportsModelSwitching() {
+>     if err := ms.SetAgentModel(ctx, "root", "openai/gpt-4o"); err != nil {
+>         return err
+>     }
+> }
+> ```
+>
+> **Wrappers that embed `runtime.Runtime`** no longer automatically forward the
+> moved methods, because Go only promotes methods declared on the embedded
+> interface itself. To expose a capability through a wrapper, either embed the
+> capability interface alongside `runtime.Runtime` (when the wrapped runtime is
+> known to implement it) or forward its methods explicitly with a type assertion
+> and fallback:
+>
+> ```go
+> type myRuntime struct {
+>     runtime.Runtime
+>     runtime.ModelSwitcher // when the wrapped runtime always supports it
+> }
+>
+> // Or forward selectively when the wrapped runtime may not support the capability:
+> func (w *myRuntime) TogglePause(ctx context.Context) (bool, error) {
+>     if pc, ok := w.Runtime.(runtime.PauseController); ok {
+>         return pc.TogglePause(ctx)
+>     }
+>     return false, runtime.ErrUnsupported
+> }
+> ```
+
 ## Execution Capability Inspection
 
 `(*runtime.LocalRuntime).AgentExecutionCapabilities(name)` returns a static
@@ -161,7 +218,8 @@ profile is available on `inspection.AgentConfigInfo`, `runtime.AgentDetails` in
 See [Execution capabilities](../../features/api-server/index.md#execution-capabilities)
 for field meanings and unknown/remote behavior.
 
-`runtime.Runtime` and existing function signatures are unchanged. The exported
+Execution capability inspection does not change `runtime.Runtime` or existing
+function signatures. The exported
 inspection/event structs have new optional fields: downstream code using
 **unkeyed** composite literals for these structs must switch to keyed literals.
 Existing keyed literals and JSON consumers accepting additional fields remain
@@ -278,7 +336,36 @@ case ev.Elicitation != nil:
         map[string]any{"token": token}, ev.Elicitation.ElicitationID)
 ```
 
-For anything beyond that, call `chat.Runtime()` to access the underlying `runtime.Runtime` directly.
+For anything beyond that, call `chat.Runtime()` to access the underlying `runtime.Runtime` directly. Optional capabilities — including model switching, thinking levels, MCP prompts, toolset management, pause control, and local-only event subscriptions (`OnElicitationRequest` and `OnToolsChanged`) — live on separate interfaces rather than `runtime.Runtime` (see [Optional Runtime Capabilities](#optional-runtime-capabilities)), so check them with type assertions before calling them.
+
+Note that `OnElicitationRequest` is invoked for every elicitation request, while `ForwardElicitation` also delivers a copy on the `Send` stream as `ev.Elicitation`. When using both paths, deduplicate by `ElicitationID` so the same request is only handled once:
+
+```go
+var seenElicitations sync.Map
+
+handleElicitation := func(req *dagentruntime.ElicitationRequestEvent) {
+    if _, dup := seenElicitations.LoadOrStore(req.ElicitationID, struct{}{}); dup {
+        return
+    }
+    // prompt the user and answer with chat.RespondToElicitation(..., req.ElicitationID)
+}
+
+rt := chat.Runtime()
+if sub, ok := rt.(dagentruntime.ElicitationRequestSubscriber); ok {
+    sub.OnElicitationRequest(func(ev dagentruntime.Event) {
+        if req, ok := ev.(*dagentruntime.ElicitationRequestEvent); ok {
+            handleElicitation(req)
+        }
+    })
+}
+if sub, ok := rt.(dagentruntime.ToolsChangedSubscriber); ok {
+    sub.OnToolsChanged(func(ev dagentruntime.Event) {
+        // handle dynamic toolset updates
+    })
+}
+```
+
+Call the same `handleElicitation(ev.Elicitation)` from the `case ev.Elicitation != nil:` branch of your `Send` loop when `ForwardElicitation` is enabled.
 
 > [!WARNING]
 > **Breaking change: `Runtime.ResumeElicitation` (#3584)**
@@ -291,11 +378,60 @@ For anything beyond that, call `chat.Runtime()` to access the underlying `runtim
 > still works and falls back to resolving the sole pending request.
 >
 > If you implement your own `runtime.Runtime` (rather than embedding
-> `runtime.LocalRuntime`/`remote.Runtime`), you do need to update your
-> method's signature to match, and also add an `OnElicitationRequest(handler
-> func(runtime.Event))` method (a no-op is fine if your runtime never raises
-> elicitations) — both are required interface methods, matching the existing
-> no-op-able pattern already used by `OnToolsChanged`/`OnBackgroundEvent`.
+> `runtime.LocalRuntime`/`remote.Runtime`), `ResumeElicitation` (with the
+> variadic `elicitationID ...string` signature) and `OnBackgroundEvent` remain
+> required interface methods. `OnElicitationRequest` and `OnToolsChanged` are
+> optional capabilities (`runtime.ElicitationRequestSubscriber` and
+> `runtime.ToolsChangedSubscriber`) and do not need to be implemented unless
+> your runtime supports them.
+
+### Experimental MCP Apps
+
+Opt in before the first connection. Use a dedicated team per client; do not share a live MCP connection between hosts with different capabilities. No user settings file is needed for the Go API.
+
+```go
+chat, err := embeddedchat.New(ctx, embeddedchat.Config{
+    AgentSource: dagentcfg.NewBytesSource("agent", []byte(agentYAML)),
+    LoadOpts: defaults.Opts(),
+    MCPApps: true,
+})
+if err != nil {
+    return err
+}
+defer chat.Close()
+```
+
+In the `Send` event loop, `ev.App` links a `ToolCallID` to an `AppID`, `ResourceURI`, `Arguments`, and the original MCP `Tool` and `Result` as JSON. Use `chat.ReadMCPApp(ctx, ev.App.AppID)` to fetch the page and its metadata. Only the page linked to this call is available. Keep the normal tool response as a fallback.
+
+After the turn finishes, handle a `tools/call` request from the view using its original MCP tool name. `askUser` below is your host's approval prompt:
+
+```go
+events, err := chat.CallMCPAppTool(ctx, appID, name, arguments)
+if err != nil {
+    return err
+}
+for ev := range events {
+    switch {
+    case ev.Tool != nil && ev.Tool.NeedsConfirmation:
+        decision := dagentruntime.ResumeReject("Not approved")
+        if askUser(ev.Tool.Call) {
+            decision = dagentruntime.ResumeApprove()
+        }
+        if err := chat.Confirm(ctx, decision); err != nil {
+            return err
+        }
+    case ev.AppResult != nil:
+        // Reply to the requesting view, not the model.
+        replyToView(ev.AppResult.Result)
+    case ev.Err != nil:
+        reportToView(ev.Err)
+    }
+}
+```
+
+For lower-level integrations, pass `runtime.WithMCPApps()` to `runtime.NewLocalRuntime`. Handle `*runtime.MCPAppEvent` and `*runtime.MCPAppResultEvent` on the stream. `ReadMCPApp` and `CallMCPAppTool` take the originating `*session.Session` after `ctx`; use `Resume` for confirmations. The optional `runtime.MCPApps` interface leaves other runtime implementations unchanged.
+
+Drain each stream before the next call. `Restart` starts a new conversation with no access to the previous handles. The [host responsibilities](../../features/api-server/index.md#host-responsibilities) for sandboxing, permissions and consent also apply to Go hosts. Submit user-approved messages with `Send`; app calls themselves never enter the model conversation.
 
 ### Direct runtime elicitation handler
 
@@ -305,7 +441,7 @@ For anything beyond that, call `chat.Runtime()` to access the underlying `runtim
 
 The RAG toolset (`type: rag`) is included in `NewDefaultToolsetRegistry()` (from `pkg/teamloader/toolsets`) and `loaderdefaults.Opts()` (from `pkg/teamloader/defaults`, using the conventional import alias `loaderdefaults`).
 
-The underlying tree-sitter code parser uses cgo, but build-tag guards in `pkg/rag/treesitter` mean importing the package is safe regardless of `CGO_ENABLED`: with `CGO_ENABLED=0` the parser stub compiles in and returns a runtime error on first use rather than failing at compile time.
+`pkg/rag/treesitter` uses pure-Go `go/ast` parsing for Go source files, so importing `pkg/rag` requires no Cgo (`CGO_ENABLED=0` works everywhere, including WASM).
 
 To disable the RAG toolset at runtime — surfacing a load-time warning rather than a deferred error from the `!cgo` stub — remove it from the registry before passing it to `teamloader.Load`. This does not remove its package dependencies; use a hand-picked registry without importing the full defaults for that:
 
@@ -465,7 +601,7 @@ options retains the legacy global fallback, including registrations made after
 runtime construction. Factories are still invoked lazily, at execution time.
 Runtime decorators used with `ResolveCommand` should forward
 `CommandEvaluatorFactory() runtime.CommandEvaluatorFactory` to preserve this
-selection. The `runtime.Runtime` interface itself is unchanged.
+selection. These options do not add methods to `runtime.Runtime`.
 
 These options also work through `embeddedchat.Config.RuntimeOptions`. Loader
 policy remains separate: `teamloader.WithStrict(config.FeatureHarness)` permits

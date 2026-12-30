@@ -135,6 +135,7 @@ remote MCP endpoints.
 | File | What it shows |
 |------|---------------|
 | [`apify.yaml`](apify.yaml) | Single MCP server (`docker:apify`). |
+| [`firecrawl.yaml`](firecrawl.yaml) | Live web search and scraping via the Docker MCP catalog (`docker:firecrawl`). |
 | [`airbnb.yaml`](airbnb.yaml) | Airbnb search via the openbnb MCP server. |
 | [`moby.yaml`](moby.yaml) | Project expert backed by `gitmcp.io/moby/moby`. |
 | [`couchbase_agent.yaml`](couchbase_agent.yaml) | Database commands through the Couchbase MCP server. |
@@ -204,43 +205,19 @@ remote MCP endpoints.
 
 ## Models, providers & routing
 
+Individual starter configs for built-in providers live alongside these examples
+— typically named `examples/<provider>.yaml`, with a few historical filenames
+linked directly from their provider pages (see the
+[Providers Overview](../docs/providers/overview/index.md) for the full list of
+built-in providers and credentials).
+
 | File | What it shows |
 |------|---------------|
 | [`custom_provider.yaml`](custom_provider.yaml) | Talking to any OpenAI-compatible endpoint via a custom provider. |
-| [`opencode-zen.yaml`](opencode-zen.yaml) | OpenCode Zen gateway (`opencode`). |
 | [`compose-secrets.yaml`](compose-secrets.yaml) | Reading API keys from Docker Compose / Swarm secrets. |
 | [`env_placeholders.yaml`](env_placeholders.yaml) | `${env.VAR}` substitution inside the YAML. |
 | [`model_env_substitution.yaml`](model_env_substitution.yaml) | `${env.VAR}` substitution in a model's `model` / `base_url`. |
-| [`api-route.yaml`](api-route.yaml) | API Route multi-model gateway provider. |
-| [`atlascloud.yaml`](atlascloud.yaml) | Atlas Cloud open-model host (`atlascloud`). |
-| [`popnow.yaml`](popnow.yaml) | PopNow multi-vendor model API (`popnow`). |
-| [`baseten.yaml`](baseten.yaml) | Baseten cloud provider. |
-| [`daoxe.yaml`](daoxe.yaml) | DaoXE multi-model gateway provider. |
-| [`opper.yaml`](opper.yaml) | Opper multi-model gateway provider. |
-| [`lunaroute.yaml`](lunaroute.yaml) | Lunaroute OpenAI-compatible provider. |
-| [`orcarouter.yaml`](orcarouter.yaml) | OrcaRouter multi-model gateway provider. |
-| [`ovhcloud.yaml`](ovhcloud.yaml) | OVHcloud AI Endpoints provider. |
-| [`runcrate.yaml`](runcrate.yaml) | Runcrate open-model host (`runcrate`). |
-| [`groq.yaml`](groq.yaml) | Groq fast-inference provider. |
-| [`fireworks.yaml`](fireworks.yaml) | Fireworks AI open-model inference (`fireworks-ai`). |
-| [`deepseek.yaml`](deepseek.yaml) | DeepSeek chat and reasoning provider. |
-| [`cerebras.yaml`](cerebras.yaml) | Cerebras fast-inference provider. |
-| [`together.yaml`](together.yaml) | Together AI open-model inference (`togetherai`). |
-| [`huggingface.yaml`](huggingface.yaml) | Hugging Face Inference Providers open-model router. |
-| [`moonshot.yaml`](moonshot.yaml) | Moonshot AI Kimi provider (`moonshotai`). |
-| [`nebius.yaml`](nebius.yaml) | Nebius Token Factory open-model inference (`nebius`). |
-| [`vercel.yaml`](vercel.yaml) | Vercel AI Gateway multi-provider router. |
-| [`cloudgpu.yaml`](cloudgpu.yaml) | CloudGPU OpenAI-compatible provider (`cloudgpu`). |
-| [`obscurify.yaml`](obscurify.yaml) | Obscurify.ai multi-model provider (`obscurify`). |
-| [`hopbase.yaml`](hopbase.yaml) | HopBase multi-model gateway (`hopbase`). |
-| [`straitly.yaml`](straitly.yaml) | Straitly multi-model gateway (`straitly`). |
-| [`morse.yaml`](morse.yaml) | Morse open-weight model provider (`morse`). |
-| [`uncensoredlabs.yaml`](uncensoredlabs.yaml) | UncensoredLabs standard and abliterated model provider (`uncensoredlabs`). |
-| [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
-| [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
-| [`grok.yaml`](grok.yaml) | xAI Grok model. |
 | [`chatgpt-images.yaml`](chatgpt-images.yaml) + [`chatgpt-images.png`](chatgpt-images.png) | ChatGPT image input with an attached sample image and automatic capability detection. |
-| [`github-copilot.yaml`](github-copilot.yaml) | GitHub Copilot models via OAuth device-flow. |
 | [`fallback_models.yaml`](fallback_models.yaml) | Automatic fallback to a secondary model when the primary fails. |
 | [`model_picker.yaml`](model_picker.yaml) | Lets the agent itself swap to a stronger model mid-conversation. |
 | [`per_tool_model_routing.yaml`](per_tool_model_routing.yaml) | Use a cheap/fast model to interpret tool results, the primary model for reasoning. |
@@ -268,6 +245,7 @@ and `opencode-zen` remain accepted for existing configurations.
 |------|---------------|
 | [`permissions.yaml`](permissions.yaml) | Top-level `permissions` block with `allow`/`deny` patterns for tool calls. |
 | [`evaluators-openai.yaml`](evaluators-openai.yaml) | Native OpenAI Decisions tool guard, routed through the configured models gateway. |
+| [`evaluators-gemini.yaml`](evaluators-gemini.yaml) | Gemini Decisions tool guard using the Google chat API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). |
 | [`evaluators.yaml`](evaluators.yaml) | TypeSafe Jev assessments with a separate, fail-closed tool-guard policy. |
 | [`evaluators-laya.yaml`](evaluators-laya.yaml) | Laya on Baseten using an exact evaluator endpoint and the same tool-guard policy. |
 | [`llm_judge.yaml`](llm_judge.yaml) | Layered defense: deterministic permissions + an LLM-as-judge `pre_tool_use` hook + user prompts. |
@@ -284,6 +262,7 @@ and `opencode-zen` remain accepted for existing configurations.
 | File | What it shows |
 |------|---------------|
 | [`hooks.yaml`](hooks.yaml) | Comprehensive tour of every hook event (`pre_tool_use`, `post_tool_use`, `before_llm_call`, `after_llm_call`, `transform`, `notification`, `session_*`, …). |
+| [`voice_cues.yaml`](voice_cues.yaml) | Use macOS `say` and `jq` to hear different voices for delegation, completion, return and errors. |
 | [`unload_on_switch.yaml`](unload_on_switch.yaml) | `on_agent_switch` builtin (`command: unload`) that unloads the previous agent's models (DMR `_unload`) so two heavy local models can share a single GPU. |
 | [`lifecycle.yaml`](lifecycle.yaml) | Per-toolset lifecycle policies (`strict`, `resilient`, `best-effort`) and restart/back-off tuning. |
 | [`post_edit.yaml`](post_edit.yaml) | Filesystem `post_edit` actions running after every file edit. |

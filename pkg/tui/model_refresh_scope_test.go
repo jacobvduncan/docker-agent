@@ -11,9 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
+	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
 type delayedModelRuntime struct {
@@ -25,7 +27,8 @@ type delayedModelRuntime struct {
 	err     error
 }
 
-func (*delayedModelRuntime) SupportsModelSwitching() bool { return true }
+func (*delayedModelRuntime) SupportsModelSwitching() bool                        { return true }
+func (*delayedModelRuntime) SetAgentModel(context.Context, string, string) error { return nil }
 func (r *delayedModelRuntime) RefreshModelsCatalog(context.Context) error {
 	close(r.started)
 	<-r.release
@@ -35,6 +38,67 @@ func (r *delayedModelRuntime) RefreshModelsCatalog(context.Context) error {
 func (r *delayedModelRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice {
 	r.lists.Add(1)
 	return []modelcatalog.ModelChoice{{Name: "original-model", Ref: "original-model"}}
+}
+
+var _ runtime.ModelSwitcher = (*delayedModelRuntime)(nil)
+
+func TestModelRefreshRequestRequiresOriginatingPickerOnTop(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		cover bool
+	}{
+		{name: "origin still on top"},
+		{name: "another picker on top", cover: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			m := newTabLifecycleModel(t)
+			rt := &delayedModelRuntime{started: make(chan struct{}), release: make(chan struct{})}
+			close(rt.release)
+			m.application = app.New(t.Context(), rt, session.New())
+			models := m.application.AvailableModels(t.Context())
+			const query = "original"
+			origin := dialog.NewModelPickerDialogWithQuery(models, query)
+			m.Update(dialog.OpenDialogMsg{Model: origin})
+			require.Same(t, origin, m.dialogMgr.TopDialog())
+
+			_, shortcut := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+			require.NotNil(t, shortcut)
+			request, ok := shortcut().(messages.RefreshModelPickerMsg)
+			require.True(t, ok)
+
+			if tt.cover {
+				top := dialog.NewModelPickerDialogWithQuery(models, query)
+				m.Update(dialog.OpenDialogMsg{Model: top})
+				require.Same(t, top, m.dialogMgr.TopDialog())
+
+				_, cmd := m.Update(request)
+				assert.Same(t, top, m.dialogMgr.TopDialog(), "a delayed refresh must not dismiss another picker")
+				assert.Nil(t, cmd, "a delayed refresh must not schedule refresh work or a toast")
+				assert.Equal(t, int32(1), rt.lists.Load(), "only the initial list lookup should run")
+				select {
+				case <-rt.started:
+					t.Error("a delayed refresh must not start catalog discovery")
+				default:
+				}
+				return
+			}
+
+			_, cmd := m.Update(request)
+			assert.Nil(t, m.dialogMgr.TopDialog(), "refresh must dismiss the originating picker immediately")
+			require.NotNil(t, cmd)
+			events := collectMsgs(cmd)
+			require.Len(t, events, 2)
+			result, ok := events[1].(modelPickerRefreshResult)
+			require.True(t, ok)
+			assert.Equal(t, query, result.result.Query)
+			assert.True(t, result.result.CatalogRefreshed)
+			assert.Equal(t, int32(2), rt.lists.Load())
+		})
+	}
 }
 
 func TestModelRefreshStaysWithOriginatingPage(t *testing.T) {

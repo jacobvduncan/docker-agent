@@ -32,6 +32,7 @@ type modelsListFlags struct {
 	format         string
 	all            bool
 	runConfig      config.RuntimeConfig
+	findProvider   func(string) (catalog.Provider, bool)
 }
 
 // listTimeout bounds the live /v1/models request for the `models list` command
@@ -42,10 +43,11 @@ const listTimeout = 5 * time.Second
 
 // liveFetchProviders is the allow-list of catalog aliases that may be queried
 // directly at their own /v1/models endpoint when models.dev does not yet
-// include them. Scoping the fetch (rather than firing for every alias absent
-// from the snapshot) prevents surprising side effects like `docker agent models
-// --provider ollama` issuing a real GET against localhost.
+// include usable models for them. Scoping the fetch (rather than firing for
+// every alias absent from the snapshot) prevents surprising side effects like
+// `docker agent models --provider ollama` issuing a real GET against localhost.
 var liveFetchProviders = map[string]bool{
+	"inference":   true,
 	"lunaroute":   true,
 	"opencode":    true,
 	"opencode-go": true,
@@ -66,7 +68,11 @@ type modelRow struct {
 type modelsCmdOption func(*config.RuntimeConfig)
 
 func newModelsCmd(opts ...modelsCmdOption) *cobra.Command {
-	var flags modelsListFlags
+	return newModelsCmdWithProviderLookup(catalog.Find, opts...)
+}
+
+func newModelsCmdWithProviderLookup(findProvider func(string) (catalog.Provider, bool), opts ...modelsCmdOption) *cobra.Command {
+	flags := modelsListFlags{findProvider: findProvider}
 	for _, opt := range opts {
 		opt(&flags.runConfig)
 	}
@@ -120,6 +126,15 @@ func newModelsListCmd(flags *modelsListFlags) *cobra.Command {
 	return cmd
 }
 
+func (f *modelsListFlags) isCustomProvider(name string) bool {
+	for customName := range f.runConfig.Providers {
+		if strings.EqualFold(customName, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *modelsListFlags) runModelsListCommand(cmd *cobra.Command, args []string) (commandErr error) {
 	ctx := cmd.Context()
 	telemetry.TrackCommand(ctx, "models", append([]string{"list"}, args...))
@@ -130,17 +145,8 @@ func (f *modelsListFlags) runModelsListCommand(cmd *cobra.Command, args []string
 	out := cli.NewPrinter(cmd.OutOrStdout())
 	env := f.runConfig.EnvProvider()
 
-	isCustomProvider := func(name string) bool {
-		for customName := range f.runConfig.Providers {
-			if strings.EqualFold(customName, name) {
-				return true
-			}
-		}
-		return false
-	}
-
 	// Custom names take precedence over built-in aliases, regardless of case.
-	customFilter := isCustomProvider(f.providerFilter)
+	customFilter := f.isCustomProvider(f.providerFilter)
 	if f.providerFilter != "" {
 		f.providerFilter = strings.ToLower(f.providerFilter)
 		if !customFilter {
@@ -175,7 +181,7 @@ func (f *modelsListFlags) runModelsListCommand(cmd *cobra.Command, args []string
 			if strings.EqualFold(r.Provider, f.providerFilter) {
 				return false
 			}
-			if customFilter || isCustomProvider(r.Provider) {
+			if customFilter || f.isCustomProvider(r.Provider) {
 				return true
 			}
 			return modelsdev.CanonicalProviderID(strings.ToLower(r.Provider)) != f.providerFilter
@@ -323,6 +329,7 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 		return rows
 	}
 
+	catalogModelsAdded := make(map[string]int)
 	for providerID, prov := range db.Providers {
 		if !catalog.IsCatalogProvider(providerID) {
 			continue
@@ -331,6 +338,9 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 			continue
 		}
 		for modelID, model := range prov.Models {
+			if catalog.IsCatalogModelExcluded(providerID, modelID) {
+				continue
+			}
 			if !slices.Contains(model.Modalities.Output, "text") {
 				continue
 			}
@@ -338,6 +348,7 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 				continue
 			}
 
+			catalogModelsAdded[providerID]++
 			ref := providerID + "/" + modelID
 			if seen[ref] {
 				continue
@@ -353,14 +364,15 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 
 	// When the user explicitly filters by provider (--provider) and that
 	// provider is one of the catalog aliases that publishes a live /v1/models
-	// endpoint but is not yet in the embedded models.dev snapshot, fetch the
-	// catalog directly. Scoping the query to liveFetchProviders keeps the
-	// listing side-effect-free for every other alias (e.g. ollama), and the
-	// `availableProviders` guard (or `--all`) prevents a network call when the
-	// user has not configured credentials for the alias.
-	if f.providerFilter != "" && (f.all || availableProviders[f.providerFilter]) && liveFetchProviders[f.providerFilter] {
-		if _, exists := db.Providers[f.providerFilter]; !exists {
-			rows = appendLiveModelRows(rows, seen, f.providerFilter, fetchProviderModels(ctx, f.providerFilter, env))
+	// endpoint without usable models in models.dev, fetch the catalog directly.
+	// Scoping the query to liveFetchProviders keeps the listing side-effect-free
+	// for every other alias (e.g. ollama), skipping configured custom providers
+	// preserves custom-provider precedence, and the `availableProviders` guard
+	// (or `--all`) prevents a network call when the user has not configured
+	// credentials for the alias.
+	if f.providerFilter != "" && !f.isCustomProvider(f.providerFilter) && (f.all || availableProviders[f.providerFilter]) && liveFetchProviders[f.providerFilter] {
+		if catalogModelsAdded[f.providerFilter] == 0 {
+			rows = appendLiveModelRows(rows, seen, f.providerFilter, f.fetchProviderModels(ctx, f.providerFilter, env))
 		}
 	}
 
@@ -436,8 +448,8 @@ type openAIModelsResponse struct {
 //     authenticated user does not silently receive an empty list from a
 //     provider that requires the API key on /v1/models.
 //   - Bounded by listTimeout (5s) so a slow endpoint cannot stall `models list`.
-func fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
-	alias, ok := catalog.Find(providerName)
+func (f *modelsListFlags) fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
+	alias, ok := f.findProvider(providerName)
 	if !ok || alias.BaseURL == "" || alias.APIType != "openai" {
 		return nil
 	}

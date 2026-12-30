@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,15 +13,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider"
 	providerbase "github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // TestSessionGetMessages_WithFirstKeptEntry covers the session-side
@@ -59,7 +65,7 @@ func TestSessionGetMessages_WithFirstKeptEntry(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 	a := agent.New("test", "test instruction")
 
-	messages := sess.GetMessages(a)
+	messages := prompt.Messages(sess, a)
 
 	var conversationMessages []chat.Message
 	for _, msg := range messages {
@@ -96,7 +102,7 @@ func TestSessionGetMessages_SummaryWithoutFirstKeptEntry(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 	a := agent.New("test", "test instruction")
 
-	messages := sess.GetMessages(a)
+	messages := prompt.Messages(sess, a)
 
 	var conversationMessages []chat.Message
 	for _, msg := range messages {
@@ -147,7 +153,7 @@ func TestDoCompactBeforeHookDeniesSkipsCompaction(t *testing.T) {
 	originalLen := len(sess.Messages)
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var sawCompactionEvent, sawSummaryEvent bool
@@ -209,7 +215,7 @@ func TestDoCompactBeforeHookSuppliesSummary(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var summaryEvent *SessionSummaryEvent
@@ -256,7 +262,7 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	logFile := dir + "/after.log"
+	logFile := dir + "/after.json"
 
 	const customSummary = "summary from the before hook"
 	beforeJSON := `{"hook_specific_output":{"hook_event_name":"before_compaction","summary":"` + customSummary + `"}}`
@@ -270,7 +276,7 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 			// regresses to passing post-compaction values we'll see
 			// input_tokens == EstimateMessageTokens(summary) instead of
 			// the pre-compaction 1234.
-			{Type: "command", Command: "cat | jq -r '\"\\(.summary)|\\(.input_tokens)|\\(.output_tokens)\"' > " + logFile, Timeout: 5},
+			{Type: "command", Command: "cat > " + logFile, Timeout: 5},
 		},
 	}
 
@@ -297,15 +303,18 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 	sess.OutputTokens = 567
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonThreshold, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonThreshold, NewChannelSink(events)))
 	close(events)
 	for range events {
 	}
 
 	logged, readErr := os.ReadFile(logFile)
 	require.NoError(t, readErr, "after_compaction hook must have run and produced the log file")
-	assert.Equal(t, customSummary+"|1234|567\n", string(logged),
-		"after_compaction must receive the produced summary and the *pre-compaction* token counts")
+	var input hooks.Input
+	require.NoError(t, json.Unmarshal(logged, &input))
+	assert.Equal(t, customSummary, input.Summary, "after_compaction must receive the produced summary")
+	assert.EqualValues(t, 1234, input.InputTokens, "after_compaction must receive the *pre-compaction* input tokens")
+	assert.EqualValues(t, 567, input.OutputTokens, "after_compaction must receive the *pre-compaction* output tokens")
 }
 
 type failingCompactionStore struct {
@@ -368,7 +377,7 @@ func TestDoCompactPersistenceFailureReportsFailedWithoutApplying(t *testing.T) {
 		session.NewMessageItem(session.UserMessage("hi")),
 		session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
 	}))
-	require.NoError(t, base.AddSession(t.Context(), sess))
+	require.NoError(t, base.AddSession(t.Context(), sess.Clone()))
 	before := len(sess.Messages)
 
 	events := make(chan Event, 32)
@@ -433,52 +442,13 @@ func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
 	require.Len(t, reloaded.Messages, 3)
 	assert.Equal(t, "persisted summary", reloaded.Messages[2].Summary)
 
-	messages := reloaded.GetMessages(root)
+	messages := prompt.Messages(reloaded, root)
 	var continuation strings.Builder
 	for _, msg := range messages {
 		continuation.WriteString(msg.Content)
 	}
 	assert.Contains(t, continuation.String(), "persisted summary")
 	assert.NotContains(t, continuation.String(), "old question", "reload must continue from the compacted view")
-}
-
-func TestDoCompactObservedRunDoesNotDuplicateSummary(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	summaryStream := newStreamBuilder().AddContent("one summary").AddStopWithUsage(1, 1).Build()
-	prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
-	root := agent.New("root", "test", agent.WithModel(prov))
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
-		WithSessionCompaction(false),
-		WithSessionStore(store),
-		WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
-	)
-	require.NoError(t, err)
-
-	sess := session.New(session.WithID("compact-dedup"), session.WithMessages([]session.Item{
-		session.NewMessageItem(session.UserMessage("hi")),
-		session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
-	}))
-	require.NoError(t, store.AddSession(t.Context(), sess))
-
-	inner := make(chan Event, 32)
-	observed := rt.observe(t.Context(), sess, inner)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(inner)))
-	close(inner)
-	for range observed {
-	}
-
-	reloaded, err := store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	var summaries int
-	for _, item := range reloaded.Messages {
-		if item.Summary != "" {
-			summaries++
-		}
-	}
-	assert.Equal(t, 1, summaries, "intrinsic persistence and the observer must not both append the summary")
 }
 
 // TestDoCompactNoHooksMatchesPriorBehavior is a regression guard: with
@@ -509,7 +479,7 @@ func TestDoCompactNoHooksMatchesPriorBehavior(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var startCount, doneCount int
@@ -537,7 +507,7 @@ func TestDoCompactNoHooksMatchesPriorBehavior(t *testing.T) {
 // TestDoCompactSummaryEventCarriesCost pins the cost plumbing of the LLM
 // compaction path: the summarization stream's billed cost
 // (compactor.Result.Cost) must land on the applied summary item and on the
-// emitted SessionSummaryEvent — the value the persistence observer stores.
+// emitted SessionSummaryEvent.
 // The compaction sub-runtime inherits the parent's model store, which is
 // what prices the summary call here.
 func TestDoCompactSummaryEventCarriesCost(t *testing.T) {
@@ -559,7 +529,7 @@ func TestDoCompactSummaryEventCarriesCost(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var summaryEvent *SessionSummaryEvent
@@ -631,4 +601,134 @@ func (s *pendingMessageStore) AddMessage(ctx context.Context, id string, msg *se
 func (s *pendingMessageStore) PersistCompaction(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error {
 	s.compacted = true
 	return s.Store.PersistCompaction(ctx, sess, input, output, item)
+}
+
+func TestCompactionCoordinatorStandalone(t *testing.T) {
+	t.Parallel()
+
+	var c compactionCoordinator
+	enabledAgent := agent.New("enabled", "test", agent.WithSessionCompaction(true))
+	disabledAgent := agent.New("disabled", "test", agent.WithSessionCompaction(false))
+
+	assert.False(t, c.isEnabled(enabledAgent))
+	c.setEnabled(true)
+	assert.True(t, c.isEnabled(enabledAgent))
+	assert.False(t, c.isEnabled(disabledAgent))
+
+	sess := session.New(session.WithUserMessage("hello"))
+	assert.False(t, c.isActive(sess.ID))
+	assert.True(t, c.acquire(sess.ID))
+	assert.True(t, c.isActive(sess.ID))
+	assert.False(t, c.acquire(sess.ID))
+	require.ErrorIs(t, c.compactWithReason(t.Context(), sess, "", compactionReasonManual, EventSinkFunc(func(Event) {})), ErrCompactionInProgress)
+	c.release(sess.ID)
+	assert.False(t, c.isActive(sess.ID))
+
+	// Budget checkExceeded callback stops native compaction without a LocalRuntime.
+	var checked bool
+	var hooksRunner hookRunner
+	c.init(compactionDeps{
+		hooks: &hooksRunner,
+		getTools: func(context.Context, *session.Session, *agent.Agent, trace.Span, EventSink, bool) ([]tools.Tool, error) {
+			return nil, nil
+		},
+		prepareMessages: func(_ context.Context, _ *session.Session, _ *agent.Agent, _ provider.Provider, msgs []chat.Message) []chat.Message {
+			return msgs
+		},
+		budget: compactionBudget{
+			checkExceeded: func(*agent.Agent, EventSink) error {
+				checked = true
+				return errCompactionBudgetExceeded
+			},
+		},
+	})
+	comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: nativeResult()}
+	res, err := c.compactNatively(t.Context(), sess, enabledAgent, comp, "", EventSinkFunc(func(Event) {}))
+	assert.True(t, checked)
+	require.ErrorIs(t, err, errCompactionBudgetExceeded)
+	assert.Nil(t, res)
+	assert.Zero(t, comp.callCount())
+}
+
+func TestDoCompactStampsMatchingCompactionIDOnItemAndEvent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("committed compaction carries matching opaque ID", func(t *testing.T) {
+		t.Parallel()
+		store := session.NewInMemorySessionStore()
+		summaryStream := newStreamBuilder().AddContent("summary text").AddStopWithUsage(10, 5).Build()
+		prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
+		root := agent.New("root", "test", agent.WithModel(prov))
+
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
+		)
+		require.NoError(t, err)
+
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("hi")),
+			session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 16)
+		require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		var summaryEvent *SessionSummaryEvent
+		for ev := range events {
+			if e, ok := ev.(*SessionSummaryEvent); ok {
+				summaryEvent = e
+			}
+		}
+		require.NotNil(t, summaryEvent)
+		require.NotEmpty(t, summaryEvent.CompactionID)
+
+		stored, err := store.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		last := stored.Messages[len(stored.Messages)-1]
+		assert.Equal(t, summaryEvent.CompactionID, last.CompactionID)
+		assert.Equal(t, "summary text", last.Summary)
+	})
+
+	t.Run("failed persistence emits no summary event", func(t *testing.T) {
+		t.Parallel()
+		store := &failingCompactionStore{Store: session.NewInMemorySessionStore(), err: errors.New("disk full")}
+		summaryStream := newStreamBuilder().AddContent("summary text").AddStopWithUsage(10, 5).Build()
+		prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
+		root := agent.New("root", "test", agent.WithModel(prov))
+
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
+		)
+		require.NoError(t, err)
+
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("hi")),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 16)
+		require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		var gotSummary bool
+		var gotFailed bool
+		for ev := range events {
+			switch e := ev.(type) {
+			case *SessionSummaryEvent:
+				gotSummary = true
+			case *SessionCompactionEvent:
+				if e.Status == "completed" && e.Outcome == CompactionOutcomeFailed {
+					gotFailed = true
+				}
+			}
+		}
+		assert.False(t, gotSummary, "failed persistence must not emit SessionSummaryEvent")
+		assert.True(t, gotFailed)
+	})
 }

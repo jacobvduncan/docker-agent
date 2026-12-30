@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -47,6 +49,7 @@ var errStreamIdle = errors.New("model stream stalled: no data received from upst
 // and metadata such as token usage.
 type streamResult struct {
 	MessageID         string
+	RetryOf           string
 	Calls             []tools.ToolCall
 	Content           string
 	ReasoningContent  string
@@ -83,15 +86,19 @@ type streamResult struct {
 // passed to CreateChatCompletionStream so that Go's HTTP transport closes the
 // underlying TCP connection and unblocks the stream reader goroutine.
 //
+// draft, when non-nil, stores the answer as it streams, so a reload shows what
+// was shown; the caller stores the completed answer in its place.
+//
 // idleTimeout bounds the wait for the next SSE chunk; production callers pass
 // streamIdleTimeoutFor, tests pass a short value.
 //
-// handleStream is a pure stream-aggregation routine: it does not touch
-// runtime state and can be unit-tested by feeding a mock chat.MessageStream.
+// handleStream is a stream-aggregation routine: besides the draft it does not
+// touch runtime state and can be unit-tested by feeding a mock
+// chat.MessageStream.
 // It is intentionally a free function rather than a method on *LocalRuntime
 // so the dependency direction is explicit (the loop calls into the chunker,
 // never the reverse).
-func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, stream chat.MessageStream, a *agent.Agent, agentTools []tools.Tool, sess *session.Session, events EventSink, idleTimeout time.Duration) (streamResult, error) {
+func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, stream chat.MessageStream, a *agent.Agent, agentTools []tools.Tool, sess *session.Session, events EventSink, draft *answerDraft, idleTimeout time.Duration) (streamResult, error) {
 	// done is closed when handleStream exits (for any reason) so the reader
 	// goroutine below can detect it and stop trying to send on recvCh.
 	done := make(chan struct{})
@@ -124,6 +131,7 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	}()
 
 	var idleTimer *time.Timer
+	var idleDeadline time.Time
 	var idleC <-chan time.Time
 	if idleTimeout != latest.DisabledStreamIdleTimeout {
 		idleTimer = time.NewTimer(idleTimeout)
@@ -132,6 +140,9 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	}
 
 	messageID := uuid.NewV4().String()
+	draft.begin(messageID)
+	draft.startCheckpointing()
+	defer draft.stopCheckpointing(ctx)
 	var fullContent strings.Builder
 	var fullReasoningContent strings.Builder
 	var thinkingSignature string
@@ -140,17 +151,31 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	var providerState *chat.ProviderState
 	var toolCalls []tools.ToolCall
 	var media []chat.MediaDelta
-	var messageUsage *chat.Usage
+	var messageUsage, startUsage *chat.Usage
 	var usageAttempts []chat.UsageAttempt
 	var providerFinishReason chat.FinishReason
 	var responseStarted bool
 
 	failedResult := func() streamResult {
-		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted}
+		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: cmp.Or(messageUsage, startUsage), UsageAttempts: usageAttempts}
 	}
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice
 	emittedPartial := make(map[string]bool) // toolCallID -> whether we've emitted a partial event
+
+	// retractStreamed withdraws the calls a failed stream announced: a retry
+	// or fallback model streams its own, and may reuse their IDs.
+	retractStreamed := func() {
+		var ids []string
+		for _, tc := range toolCalls {
+			if emittedPartial[tc.ID] {
+				ids = append(ids, tc.ID)
+			}
+		}
+		if len(ids) > 0 {
+			events.Emit(ToolCallsRetracted(ids, a.Name()))
+		}
+	}
 	toolDefMap := make(map[string]tools.Tool, len(agentTools))
 
 	// xmlToolCallGate suppresses AgentChoice events once a <tool_call> tag is
@@ -171,23 +196,23 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 	// appendContent accumulates and emits assistant text that survived the
 	// marker filter, keeping the live event text and fullContent identical
-	// while gating raw <tool_call> XML out of the event stream.
+	// while gating raw <tool_call> XML out of the event stream and the draft.
 	appendContent := func(content string) {
 		if content == "" {
 			return
 		}
-		if !xmlToolCallGate {
-			tagIdx := strings.Index(content, "<tool_call>")
-			if tagIdx < 0 {
-				events.Emit(AgentChoice(a.Name(), sess.ID, content, messageID))
-			} else {
-				xmlToolCallGate = true
-				if tagIdx > 0 {
-					events.Emit(AgentChoice(a.Name(), sess.ID, content[:tagIdx], messageID))
-				}
-			}
-		}
 		fullContent.WriteString(content)
+		if xmlToolCallGate {
+			return
+		}
+		if tagIdx := strings.Index(content, "<tool_call>"); tagIdx >= 0 {
+			xmlToolCallGate = true
+			content = content[:tagIdx]
+		}
+		if content != "" {
+			draft.addContent(ctx, content)
+			events.Emit(AgentChoice(a.Name(), sess.ID, content, messageID))
+		}
 	}
 
 	// finishAssistantText flushes the marker filter's withheld tail and pairs
@@ -220,8 +245,8 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		fullContent.Reset()
 		fullContent.WriteString(textBefore)
 		for _, tc := range toolCalls {
-			toolDef := toolDefMap[tc.Function.Name]
-			events.Emit(PartialToolCall(tc, toolDef, a.Name()))
+			tc.Function.Name = canonicalToolName(tc.Function.Name)
+			events.Emit(PartialToolCall(tc, toolDefMap[tc.Function.Name], a.Name()))
 		}
 	}
 
@@ -237,25 +262,42 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		sess.SetUsage(input, messageUsage.OutputTokens)
 	}
 
+	failIdleStream := func() (streamResult, error) {
+		slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
+			"agent", a.Name(),
+			"session_id", sess.ID,
+			"idle_timeout", idleTimeout,
+		)
+		// Cancel the HTTP request context so Go's transport closes the
+		// underlying TCP connection and unblocks the reader goroutine.
+		if cancelStream != nil {
+			cancelStream(errStreamIdle)
+		}
+		retractStreamed()
+		return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
+			idleTimeout, errStreamIdle)
+	}
+
+	resetIdle := true
 mainLoop:
 	for {
+		// Bound each wait for the next chunk, not the time spent on the last
+		// one: storing it is not the model stalling.
+		if idleTimer != nil && resetIdle {
+			idleDeadline = time.Now().Add(idleTimeout)
+			idleTimer.Reset(idleTimeout)
+		}
 		select {
 		case res := <-recvCh:
-			// Reset the idle timer on every received chunk.
-			if idleTimer != nil {
-				if !idleTimer.Stop() {
-					select {
-					case <-idleTimer.C:
-					default:
-					}
-				}
-				idleTimer.Reset(idleTimeout)
-			}
-
+			resetIdle = true
 			if errors.Is(res.err, io.EOF) {
 				break mainLoop
 			}
 			if res.err != nil {
+				retractStreamed()
+				if errors.Is(res.err, modelerrors.ErrSchemaEnforcementFailed) {
+					draft.discard(ctx)
+				}
 				return failedResult(), fmt.Errorf("error receiving from stream: %w", res.err)
 			}
 
@@ -266,6 +308,9 @@ mainLoop:
 				// Gemini) emit updated usage on every chunk with cumulative
 				// token counts, so the last value is the most accurate.
 				messageUsage = response.Usage
+			}
+			if response.StartUsage != nil {
+				startUsage = response.StartUsage
 			}
 			if len(response.UsageAttempts) > 0 {
 				usageAttempts = response.UsageAttempts
@@ -302,6 +347,7 @@ mainLoop:
 				toolCalls = nil
 				clear(toolCallIndex)
 				clear(emittedPartial)
+				draft.dropReasoning(ctx)
 				if fullReasoningContent.Len() > 0 {
 					events.Emit(AgentChoiceReasoningReset(a.Name(), sess.ID, messageID))
 				}
@@ -316,6 +362,27 @@ mainLoop:
 			if len(choice.Delta.Media) > 0 {
 				responseStarted = true
 				media = append(media, choice.Delta.Media...)
+			}
+
+			// Text in a terminal chunk belongs to the answer too: some
+			// OpenAI-compatible providers send the last delta together with
+			// finish_reason, so accumulate it before the early return below.
+			if choice.Delta.ReasoningContent != "" {
+				responseStarted = true
+				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
+				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
+				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
+			}
+
+			// Capture thinking signature for Anthropic extended thinking
+			if choice.Delta.ThinkingSignature != "" {
+				responseStarted = true
+				thinkingSignature = choice.Delta.ThinkingSignature
+			}
+
+			if choice.Delta.Content != "" {
+				responseStarted = true
+				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
 			// Accumulate tool call deltas from this chunk *before* evaluating the
@@ -363,49 +430,25 @@ mainLoop:
 					// on every token.
 					if tc.Function.Name != "" && (learningName || delta.Function.Arguments != "") {
 						if !emittedPartial[delta.ID] || delta.Function.Arguments != "" {
+							// Named as dispatch will name it: the definition says whether the call is the client's.
+							name := canonicalToolName(tc.Function.Name)
 							partial := tools.ToolCall{
 								ID:   tc.ID,
 								Type: tc.Type,
 								Function: tools.FunctionCall{
-									Name:      tc.Function.Name,
+									Name:      name,
 									Arguments: delta.Function.Arguments,
 								},
 							}
 							toolDef := tools.Tool{}
 							if !emittedPartial[delta.ID] {
-								toolDef = toolDefMap[tc.Function.Name]
+								toolDef = toolDefMap[name]
 							}
 							events.Emit(PartialToolCall(partial, toolDef, a.Name()))
 							emittedPartial[delta.ID] = true
 						}
 					}
 				}
-				// Short-circuit only when the chunk carried nothing but tool call
-				// deltas. If it also carries a terminal finish reason, fall through
-				// so the early return below sees the freshly accumulated call.
-				if choice.FinishReason == "" {
-					continue
-				}
-			}
-
-			// Text in a terminal chunk belongs to the answer too: some
-			// OpenAI-compatible providers send the last delta together with
-			// finish_reason, so accumulate it before the early return below.
-			if choice.Delta.ReasoningContent != "" {
-				responseStarted = true
-				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
-				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
-			}
-
-			// Capture thinking signature for Anthropic extended thinking
-			if choice.Delta.ThinkingSignature != "" {
-				responseStarted = true
-				thinkingSignature = choice.Delta.ThinkingSignature
-			}
-
-			if choice.Delta.Content != "" {
-				responseStarted = true
-				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
 			if choice.FinishReason == chat.FinishReasonStop || choice.FinishReason == chat.FinishReasonLength || choice.FinishReason == chat.FinishReasonRefusal {
@@ -475,24 +518,30 @@ mainLoop:
 				providerFinishReason = choice.FinishReason
 			}
 
+		case <-draft.checkpointC():
+			if idleTimer == nil {
+				draft.flushCheckpoint(ctx)
+			} else {
+				// Preserve the remaining provider wait, excluding time in the store.
+				remaining := time.Until(idleDeadline)
+				if remaining <= 0 {
+					// Both timers may be ready; do not revive an expired stream.
+					return failIdleStream()
+				}
+				idleTimer.Stop()
+				draft.flushCheckpoint(ctx)
+				idleDeadline = time.Now().Add(remaining)
+				idleTimer.Reset(remaining)
+			}
+			resetIdle = false
+
 		case <-ctx.Done():
 			// Context cancelled (SIGTERM, Ctrl+C, or the caller cancelling the
 			// stream). Return promptly so graceful shutdown can proceed.
 			return failedResult(), ctx.Err()
 
 		case <-idleC:
-			slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
-				"agent", a.Name(),
-				"session_id", sess.ID,
-				"idle_timeout", idleTimeout,
-			)
-			// Cancel the HTTP request context so Go's transport closes the
-			// underlying TCP connection and unblocks the reader goroutine.
-			if cancelStream != nil {
-				cancelStream(errStreamIdle)
-			}
-			return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
-				idleTimeout, errStreamIdle)
+			return failIdleStream()
 		}
 	}
 

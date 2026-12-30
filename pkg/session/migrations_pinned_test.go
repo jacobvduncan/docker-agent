@@ -39,7 +39,7 @@ func TestMigrationCatalogIsContentPinned(t *testing.T) {
 
 	got := digestMigrationCatalog(getAllMigrations())
 
-	const wantDigest = "514bac277e3155870ff1113ac1b6582deab5226675598c92fb90f451b445b8ad"
+	const wantDigest = "6b800a2f285fbb136ce1cda73f35d9d1007fec9b9f0dde3d6849f486e0ef597c"
 	if got != wantDigest {
 		t.Fatalf(`migration catalogue content has changed.
 

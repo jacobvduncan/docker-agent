@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
+	"github.com/docker/docker-agent/pkg/model/provider/providers"
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
@@ -357,19 +358,25 @@ func (f *doctorFlags) buildReport(ctx context.Context, agentRef string) (*doctor
 		}
 	}
 
-	// Auto-model problems only block runs that need a model from Docker
-	// Agent. A harness-only file never does, so demote them to a note while
-	// keeping Usable truthful in the report.
-	if harnessOnly && len(autoIssues) > 0 {
-		autoStatus.Note = fmt.Sprintf("not required: every agent in %s runs through a coding harness", agentRef)
-	} else {
-		report.Issues = append(report.Issues, autoIssues...)
-	}
-	report.AutoModel = autoStatus
-
+	// First, because it resolves the first_available selectors.
 	if agentCfg != nil {
 		f.checkAgentFile(ctx, agentRef, agentCfg, env, sources, report)
 	}
+
+	// Auto-model problems only block runs that need the auto model. Demote them
+	// to a note for the other files, while keeping Usable truthful in the
+	// report. With a models gateway the problem is the sign-in, which every
+	// model needs.
+	switch {
+	case len(autoIssues) == 0:
+	case harnessOnly:
+		autoStatus.Note = fmt.Sprintf("not required: every agent in %s runs through a coding harness", agentRef)
+	case agentCfg != nil && f.runConfig.ModelsGateway == "" && config.AgentModelsReady(ctx, agentCfg, providers.NewDefaultRegistry(), env):
+		autoStatus.Note = fmt.Sprintf("not required: the agents in %s use their own models", agentRef)
+	default:
+		report.Issues = append(report.Issues, autoIssues...)
+	}
+	report.AutoModel = autoStatus
 
 	return report, nil
 }
@@ -391,11 +398,12 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	}
 
 	requiredBy := map[string][]string{}
-	for _, name := range config.RequiredModelEnvVars(ctx, cfg, f.runConfig.ModelsGateway, env) {
+	modelVars, explicit := config.ModelEnvRequirements(ctx, cfg, f.runConfig.ModelsGateway, env)
+	for _, name := range modelVars {
 		requiredBy[name] = append(requiredBy[name], "models")
 	}
 	evaluatorOpts := append([]options.Opt{options.WithGateway(f.runConfig.ModelsGateway)}, f.runConfig.EvaluatorOptions...)
-	for _, name := range config.RequiredEvaluatorEnvVars(cfg, evaluatorOpts...) {
+	for _, name := range config.RequiredEvaluatorEnvVars(ctx, cfg, env, evaluatorOpts...) {
 		requiredBy[name] = append(requiredBy[name], "evaluators")
 	}
 	toolVars, toolErr := config.GatherEnvVarsForTools(ctx, cfg)
@@ -409,7 +417,12 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(requiredBy)) {
 		requirement := doctorEnvRequirement{EnvVar: name, RequiredBy: strings.Join(requiredBy[name], ", ")}
-		if source, foundAs, ok := findSource(ctx, sources, name); ok {
+		lookupCtx := ctx
+		if explicit[name] {
+			lookupCtx = environment.WithoutChatGPTLogin(ctx)
+		}
+		requireUsable := explicit[name] || slices.Contains(requiredBy[name], "evaluators")
+		if source, foundAs, ok := findSourceValue(lookupCtx, sources, name, requireUsable); ok {
 			requirement.Found = true
 			requirement.Source = source
 			if foundAs != name {
@@ -538,11 +551,30 @@ func providerCredentialHint(provider, envVar string) string {
 // are skipped so a source that merely defines the variable (e.g. an env file
 // with `KEY=`) is not reported as supplying a credential.
 func findSource(ctx context.Context, sources []environment.Source, name string) (source, foundAs string, found bool) {
-	for _, candidate := range environment.LookupNames(name) {
-		for _, s := range sources {
-			if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
-				return s.Name, candidate, true
+	return findSourceValue(ctx, sources, name, false)
+}
+
+// With requireUsable, blank values in higher-priority sources shadow valid ones.
+func findSourceValue(ctx context.Context, sources []environment.Source, name string, requireUsable bool) (source, foundAs string, found bool) {
+	names := environment.LookupNames(name)
+	if !requireUsable {
+		for _, candidate := range names {
+			for _, s := range sources {
+				if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
+					return s.Name, candidate, true
+				}
 			}
+		}
+		return "", "", false
+	}
+	// Mirrors environment.PrefixedProvider: non-empty overrides win, then the first source defining the name.
+	for _, candidate := range names {
+		for _, s := range sources {
+			value, ok := s.Provider.Get(ctx, candidate)
+			if !ok || (value == "" && candidate != name) {
+				continue
+			}
+			return s.Name, candidate, strings.TrimSpace(value) != ""
 		}
 	}
 	return "", "", false

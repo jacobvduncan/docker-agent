@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -25,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 )
 
 func loadRequest(s *Session) acpsdk.LoadSessionRequest {
@@ -90,7 +94,8 @@ func TestLoadReplaysHistoryWithoutExecution(t *testing.T) {
 	assert.NotEqual(t, updates[3].ToolCall.ToolCallId, updates[5].ToolCall.ToolCallId)
 	assert.Equal(t, updates[5].ToolCall.ToolCallId, updates[6].ToolCallUpdate.ToolCallId)
 	assert.Equal(t, updates[3].ToolCall.ToolCallId, updates[7].ToolCallUpdate.ToolCallId)
-	assert.Equal(t, "transformed output", updates[7].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+	toolContent, _ := updates[7].ToolCallUpdate.Content.Value()
+	assert.Equal(t, "transformed output", toolContent[0].Content.Content.Text.Text)
 	require.NotNil(t, updates[8].AvailableCommandsUpdate)
 	wire := strings.Join(out.lines(), "\n")
 	for _, hidden := range []string{"hidden user", "hidden instructions", "hidden child prompt", "private signature", "raw secret", "internal summary", "in_progress", "pending"} {
@@ -106,6 +111,70 @@ func TestLoadReplaysHistoryWithoutExecution(t *testing.T) {
 	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(s.id), Cwd: s.workingDir})
 	require.NoError(t, err)
 	assert.Len(t, out.lines(), firstCount*2+1, "resume only refreshes commands")
+}
+
+func TestLoadReplaysTodoPlan(t *testing.T) {
+	t.Parallel()
+	a, s := newResumeFixture(t, t.TempDir())
+	out := &captureWriter{}
+	captureReplay(t, a, out)
+	call := tools.ToolCall{ID: "plan", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos, Arguments: `{"descriptions":["plan","ship"]}`}}
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}, ToolDefinitions: []tools.Tool{{Name: todo.ToolNameCreateTodos, Category: "todo"}}}})
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: "plan", Content: "created", ToolResultMeta: []todo.Todo{
+		{ID: "todo_1", Description: "plan", Status: "completed"},
+		{ID: "todo_2", Description: "ship", Status: "in-progress"},
+	}}})
+	_, err := a.LoadSession(t.Context(), loadRequest(s))
+	require.NoError(t, err)
+	updates := replayUpdates(t, out, s.id)
+	require.Len(t, updates, 4)
+	require.NotNil(t, updates[1].ToolCallUpdate)
+	require.NotNil(t, updates[2].Plan, "the plan follows the todo result that set it")
+	assert.Equal(t, []acpsdk.PlanEntry{
+		{Content: "plan", Status: acpsdk.PlanEntryStatusCompleted, Priority: acpsdk.PlanEntryPriorityMedium},
+		{Content: "ship", Status: acpsdk.PlanEntryStatusInProgress, Priority: acpsdk.PlanEntryPriorityMedium},
+	}, updates[2].Plan.Entries)
+}
+
+func TestLoadBoundsTodoPlanTooLargeToReplay(t *testing.T) {
+	t.Parallel()
+	a, s := newResumeFixture(t, t.TempDir())
+	out := &captureWriter{}
+	captureReplay(t, a, out)
+	long := strings.Repeat("x", maxReplayUpdateBytes)
+	many := make([]todo.Todo, maxReplayUpdateBytes/replayPlanEntryBytes+1)
+	for i := range many {
+		many[i] = todo.Todo{ID: fmt.Sprintf("todo_%d", i+1), Description: long[:replayPlanEntryBytes], Status: "pending"}
+	}
+	for _, result := range []struct {
+		id    string
+		todos []todo.Todo
+	}{
+		{"long", []todo.Todo{{ID: "todo_1", Description: long, Status: "pending"}}},
+		{"many", many},
+	} {
+		call := tools.ToolCall{ID: result.id, Function: tools.FunctionCall{Name: todo.ToolNameCreateTodo, Arguments: `{}`}}
+		s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}, ToolDefinitions: []tools.Tool{{Name: todo.ToolNameCreateTodo, Category: "todo"}}}})
+		s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: result.id, Content: "created", ToolResultMeta: result.todos}})
+	}
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "after the plans"}})
+	_, err := a.LoadSession(t.Context(), loadRequest(s))
+	require.NoError(t, err, "a plan too large to replay does not keep the session from loading")
+
+	var plans []*acpsdk.SessionUpdatePlan
+	var last string
+	for _, update := range replayUpdates(t, out, s.id) {
+		if update.Plan != nil {
+			plans = append(plans, update.Plan)
+		}
+		if update.AgentMessageChunk != nil {
+			last = update.AgentMessageChunk.Content.Text.Text
+		}
+	}
+	require.Len(t, plans, 1, "a plan still too large with its entries shortened is skipped")
+	require.Len(t, plans[0].Entries, 1)
+	assert.Equal(t, long[:replayPlanEntryBytes]+" [truncated for replay]", plans[0].Entries[0].Content, "a long entry is shortened")
+	assert.Equal(t, "after the plans", last, "the transcript goes on after the plans")
 }
 
 func TestLoadToolOccurrencesAndMissingResults(t *testing.T) {
@@ -716,4 +785,150 @@ func TestLoadColdReplayFailureClosesCandidate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, a.sessions)
 	assert.Equal(t, int32(1), ts.stops.Load())
+}
+
+func TestLoadReorderedRoots(t *testing.T) {
+	t.Parallel()
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, oldRoot, web, docs := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			a, s := newResumeFixture(t, api, oldRoot)
+			s.sess.AddMessage(session.UserMessage("saved history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold load must stay anchored on saved directory")
+					return loaded, nil
+				}
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{api, docs, web},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			require.NoError(t, err)
+			updates := replayUpdates(t, out, s.id)
+			require.NotEmpty(t, updates)
+			assert.Equal(t, "saved history", updates[0].UserMessageChunk.Content.Text.Text)
+
+			current := a.sessions[s.id]
+			require.NotNil(t, current)
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web, docs}, roots)
+
+			realAPI, err := filepath.EvalSymlinks(api)
+			require.NoError(t, err)
+			relResolved, err := a.resolveSessionPath(s.id, "note.txt")
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(realAPI, "note.txt"), relResolved)
+			for _, allowed := range []string{api, web, docs} {
+				_, err := a.resolveSessionPath(s.id, filepath.Join(allowed, "file.txt"))
+				require.NoError(t, err)
+			}
+			_, err = a.resolveSessionPath(s.id, filepath.Join(oldRoot, "file.txt"))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoadReorderedRootsAlias(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink privileges vary on Windows")
+	}
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, web := t.TempDir(), t.TempDir()
+			alias := filepath.Join(t.TempDir(), "api-alias")
+			require.NoError(t, os.Symlink(api, alias))
+			a, s := newResumeFixture(t, api)
+			s.sess.AddMessage(session.UserMessage("alias history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold load must retain saved spelling")
+					return loaded, nil
+				}
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{alias},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			require.NoError(t, err)
+			updates := replayUpdates(t, out, s.id)
+			require.NotEmpty(t, updates)
+			assert.Equal(t, "alias history", updates[0].UserMessageChunk.Content.Text.Text)
+			current := a.sessions[s.id]
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web}, roots)
+		})
+	}
+}
+
+func TestLoadRejectsReorderedListMissingAnchorBeforeReplay(t *testing.T) {
+	t.Parallel()
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, oldRoot, web, docs := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			a, s := newResumeFixture(t, api, oldRoot)
+			s.sess.AddMessage(session.UserMessage("saved history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{docs},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			var rpcErr *acpsdk.RequestError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, -32602, rpcErr.Code)
+			require.ErrorContains(t, err, "must match")
+			assert.Empty(t, out.lines(), "rejected load must not emit replay notifications")
+			_, roots := s.workspaceSnapshot()
+			assert.Equal(t, []string{oldRoot}, roots)
+			if cold {
+				assert.Empty(t, a.sessions)
+			} else {
+				assert.Same(t, s, a.sessions[s.id])
+			}
+		})
+	}
 }

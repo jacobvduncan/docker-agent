@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -168,7 +170,9 @@ func createCLIRuntimeConfig(t *testing.T, f *runExecFlags, loaded *teamloader.Lo
 
 func cliRuntimeModelChoice(t *testing.T, rt runtime.Runtime, ref string) modelcatalog.ModelChoice {
 	t.Helper()
-	choices := rt.AvailableModels(t.Context())
+	ms, ok := rt.(runtime.ModelSwitcher)
+	require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+	choices := ms.AvailableModels(t.Context())
 	index := slices.IndexFunc(choices, func(choice modelcatalog.ModelChoice) bool { return choice.Ref == ref })
 	require.NotEqual(t, -1, index, "model %q missing from CLI runtime picker", ref)
 	return choices[index]
@@ -189,7 +193,9 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, wantEncrypted, loaded.EncryptedConfig)
 			assert.Equal(t, explicit, f.runConfig.EncryptedConfig, "source resolution must not mutate shared config")
 			rt, sess := createCLIRuntimeConfig(t, f, loaded, runtime.CreateSessionRequest{AgentName: "reviewer", WorkingDir: f.runConfig.WorkingDir})
-			assert.True(t, rt.SupportsModelSwitching())
+			ms, ok := rt.(runtime.ModelSwitcher)
+			require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+			assert.True(t, ms.SupportsModelSwitching())
 			assert.Equal(t, "reviewer", rt.CurrentAgentName(t.Context()))
 			reviewer, err := loaded.Team.Agent("reviewer")
 			require.NoError(t, err)
@@ -201,7 +207,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.True(t, cliRuntimeModelChoice(t, rt, "secondary").IsDefault)
 			assert.False(t, cliRuntimeModelChoice(t, rt, "primary").IsDefault)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "primary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "primary"))
 			switched := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "primary", switched.ModelConfig.Name)
 			assert.Equal(t, f.runConfig.ModelsGateway, switched.ModelOptions.Gateway())
@@ -213,7 +219,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			require.NotNil(t, switched.ModelConfig.MaxTokens)
 			assert.Equal(t, int64(456), *switched.ModelConfig.MaxTokens)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
 			inline := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "gpt-4o-mini", inline.ModelConfig.Model)
 			assert.Equal(t, f.runConfig.ModelsGateway, inline.ModelOptions.Gateway())
@@ -227,7 +233,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, int64(2048), catalog.OutputLimit)
 			assert.InDelta(t, 2, catalog.InputCost, 1e-9)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
 			inherited := reviewer.Model(t.Context()).BaseConfig()
 			require.NotNil(t, inherited.ModelConfig.Temperature)
 			assert.InDelta(t, 0.7, *inherited.ModelConfig.Temperature, 1e-9)
@@ -239,7 +245,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Same(t, f.runConfig.EnvProviderOverride, inherited.Env)
 			assert.Empty(t, inherited.ModelOptions.Gateway())
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "secondary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "secondary"))
 			custom := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, initial.ModelConfig, custom.ModelConfig)
 			assert.Empty(t, custom.ModelOptions.Gateway(), "custom endpoints bypass the gateway")
@@ -268,7 +274,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			default:
 				t.Fatal("runtime never reached the configured provider")
 			}
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", ""))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", ""))
 			assert.False(t, reviewer.HasModelOverride())
 			assert.Equal(t, initial.ModelConfig, reviewer.Model(t.Context()).BaseConfig().ModelConfig)
 			require.NoError(t, rt.SetCurrentAgent(t.Context(), "root"))
@@ -359,4 +365,162 @@ func TestCLIRuntimeConfig_EnforcesManifestRunAndNamedBudgets(t *testing.T) {
 			assert.Len(t, requests, 1, "an exhausted conversation budget must block the next model call")
 		})
 	}
+}
+
+func TestLoadInteractiveChatGPTAgentWithoutStoredLogin(t *testing.T) {
+	t.Setenv("SANDBOX_VM_ID", "")
+	const explicitNamedTokenKey = "    token_key: WORK_OAUTH_TOKEN\n"
+	for name, manifest := range map[string]string{
+		"direct": `
+agents:
+  root:
+    model: chatgpt/gpt-5.2
+    instruction: test
+`,
+		"named provider": `
+providers:
+  work:
+    provider: chatgpt
+    token_key: CHATGPT_OAUTH_TOKEN
+models:
+  chosen:
+    provider: work
+    model: gpt-5.2
+agents:
+  root:
+    model: chosen
+    instruction: test
+`,
+		"first available": `
+models:
+  chosen:
+    first_available: [chatgpt/gpt-5.2]
+agents:
+  root:
+    model: chosen
+    instruction: test
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := config.NewBytesSource("chatgpt.yaml", []byte(manifest))
+			f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
+			f.runConfig.EnvProviderOverride = environment.NewNoEnvProvider()
+			req := runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig}
+			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
+			_, err := f.loadAgentFrom(t.Context(), req)
+			require.ErrorContains(t, err, "CHATGPT_OAUTH_TOKEN")
+
+			f.disabledCommands = nil
+			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
+			result, err := f.loadAgentFrom(t.Context(), req)
+			require.NoError(t, err)
+			for _, args := range [][]string{{"chatgpt.yaml"}, {"chatgpt.yaml", "hello"}} {
+				err := f.startupLoginError(t.Context(), result.Team, args)
+				require.ErrorContains(t, err, "CHATGPT_OAUTH_TOKEN")
+				assert.True(t, errorIndicatesNoUsableModel(err))
+			}
+			require.NoError(t, f.startupLoginError(t.Context(), result.Team, []string{"chatgpt.yaml", " /login chatgpt ", "hello"}))
+			require.NoError(t, f.startupLoginError(t.Context(), result.Team, []string{"chatgpt.yaml", "/logout", "/login", "hello"}))
+			stopToolSets(t.Context(), result.Team)
+
+			if name == "named provider" {
+				explicit := strings.Replace(manifest, "    token_key: CHATGPT_OAUTH_TOKEN\n", explicitNamedTokenKey, 1)
+				req.Source = config.NewBytesSource("chatgpt.yaml", []byte(explicit))
+				_, err := f.loadAgentFrom(t.Context(), req)
+				require.ErrorContains(t, err, "WORK_OAUTH_TOKEN")
+			}
+		})
+	}
+}
+
+func TestStartupLogoutWithoutLogin(t *testing.T) {
+	t.Setenv("SANDBOX_VM_ID", "")
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+
+	f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
+	args := []string{"chatgpt.yaml", " /logout chatgpt "}
+	f.runConfig.EnvProviderOverride = environment.NewChatGPTLoginProvider()
+	f.interactiveLogin = f.canDeferChatGPTAuth(true, args)
+	loaded := loadCLIRuntimeConfig(t, &f, "agents:\n  root:\n    model: chatgpt/gpt-5.2\n    instruction: test\n")
+	require.NoError(t, f.startupLoginError(t.Context(), loaded.Team, args))
+
+	assert.False(t, f.canDeferChatGPTAuth(false, args))
+	assert.False(t, f.canDeferChatGPTAuth(true, []string{"chatgpt.yaml", "hello", "/logout"}))
+	f.lean = true
+	assert.False(t, f.canDeferChatGPTAuth(true, args))
+	f.lean = false
+	f.disabledCommands = append(f.disabledCommands, "LoGoUt")
+	assert.False(t, f.canDeferChatGPTAuth(true, args))
+}
+
+func TestStartupSetupChecksResolvedRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, model string
+		wantSetup             bool
+	}{
+		{"usable named route", "openai", "gpt-5", false},
+		{"all routes need login", "chatgpt", "gpt-5.2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runExecFlags{interactiveLogin: true}
+			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+			result := loadCLIRuntimeConfig(t, &f, `
+models:
+  named:
+    provider: `+tc.provider+`
+    model: `+tc.model+`
+  router:
+    provider: chatgpt
+    model: gpt-5.2
+    routing:
+      - model: named
+        examples: ["explain this code"]
+agents:
+  root:
+    model: router
+    instruction: test
+`)
+			err := f.startupLoginError(t.Context(), result.Team, []string{"agent.yaml", "explain this code"})
+			if tc.wantSetup {
+				require.ErrorContains(t, err, "CHATGPT_OAUTH_TOKEN")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestStartupSetupSkipsUsableModels(t *testing.T) {
+	for _, model := range []string{"chatgpt/gpt-5.2", "openai/gpt-5"} {
+		t.Run(model, func(t *testing.T) {
+			f := runExecFlags{interactiveLogin: true}
+			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{
+				"OPENAI_API_KEY": "test-key", "CHATGPT_OAUTH_TOKEN": "test-token",
+			})
+			result := loadCLIRuntimeConfig(t, &f, "agents:\n  root:\n    model: "+model+"\n    instruction: test\n")
+			require.NoError(t, f.startupLoginError(t.Context(), result.Team, []string{"agent.yaml"}))
+		})
+	}
+}
+
+func TestInteractiveRuntimeRestoresSavedChatGPTOverrideBeforeLogin(t *testing.T) {
+	f := runExecFlags{interactiveLogin: true}
+	f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	loaded := loadCLIRuntimeConfig(t, &f, `
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: test
+`)
+	rt, sess := createCLIRuntimeConfig(t, &f, loaded, runtime.CreateSessionRequest{AgentName: "root"})
+	a := app.New(t.Context(), rt, sess)
+	sess.SetAgentModelOverride("root", "chatgpt/gpt-5.2")
+	a.ReplaceSession(t.Context(), sess)
+
+	local := rt.(*runtime.LocalRuntime)
+	models := local.CurrentAgent().EffectiveModels()
+	require.Len(t, models, 1)
+	assert.Equal(t, "chatgpt/gpt-5.2", models[0].ID().String())
 }

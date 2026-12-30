@@ -16,8 +16,7 @@ models:
     first_available: [list] # Optional: candidate model refs, tried in order by available credentials.
                             # Mutually exclusive with other model settings.
     provider: string # Required unless using first_available. One of: openai, anthropic, google, amazon-bedrock,
-                     # dmr, mistral, xai, nebius, nvidia, minimax, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs,
-                     # azure, ollama, github-copilot, or a named provider defined
+                     # dmr, any built-in provider alias (see Providers Overview), or a named provider defined
                      # under the top-level `providers:` section.
     model: string # Required: model identifier
     description: string # Optional: human-readable summary of the model's purpose or strengths
@@ -87,7 +86,7 @@ runtime:
 models:
   slow:
     provider: google
-    model: gemini-2.5-flash
+    model: gemini-4-neon
     stream_idle_timeout: 20m
   local:
     provider: ollama
@@ -104,7 +103,7 @@ agents:
 | Property              | Type       | Required | Description                                                                           |
 | --------------------- | ---------- | -------- | ------------------------------------------------------------------------------------- |
 | `first_available`     | array      | ✗        | Candidate model references tried in order; selects the first whose credentials are configured. Mutually exclusive with other model settings. |
-| `provider`            | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Provider: `openai`, `anthropic`, `google`, `amazon-bedrock`, `dmr`, `mistral`, `xai`, `nebius`, `nvidia`, `minimax`, `baseten`, `daoxe`, `ovhcloud`, `groq`, `fireworks-ai`, `deepseek`, `cerebras`, `togetherai`, `huggingface`, `moonshotai`, `vercel`, `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `requesty`, `openrouter`, `opper`, `runcrate`, `api-route`, `lunaroute`, `orcarouter`, `atlascloud`, `popnow`, `cloudgpu`, `obscurify`, `hopbase`, `straitly`, `morse`, `azure`, `ollama`, `github-copilot`, `chatgpt`, `opencode`, `opencode-go`, or any [named provider](../../providers/custom/index.md). |
+| `provider`            | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Provider: `openai`, `anthropic`, `google`, `amazon-bedrock`, `dmr`, any [built-in provider](../../providers/overview/index.md), or any [named provider](../../providers/custom/index.md). |
 | `model`               | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Model name (e.g., `gpt-4o`, `claude-sonnet-5-5`, `gemini-3.5-flash`) |
 | `description`         | string     | ✗        | Informational, human-readable summary of the model's purpose or strengths (e.g., "fast and cheap, good for summaries"). Not sent to the model. Can be combined with `first_available` (a selector's description is kept when it resolves). |
 | `stream_idle_timeout` | duration/int | ✗ | Maximum silence between stream chunks; overrides `runtime.stream_idle_timeout`. See [Stream idle timeout](#stream-idle-timeout). |
@@ -168,7 +167,7 @@ models:
 
   proxy-multimodal:
     provider: vision-proxy
-    model: gemini-2.5-pro
+    model: gemini-4-carbon
     capabilities:
       image: true
       pdf: true
@@ -220,7 +219,7 @@ Agent never infers this capability from the model name.
 models:
   gemini-image:
     provider: google
-    model: gemini-2.5-flash-image
+    model: gemini-3.1-flash-image
     output_capabilities:
       image: true # this model is declared able to generate image output
 ```
@@ -414,12 +413,15 @@ title_model: anthropic/claude-haiku-4-5
 
 The value can be a named entry from the `models` stanza or an inline
 `provider/model` string. When omitted, the agent's primary model generates
-titles.
+titles. The reference can itself be a `first_available` selector; the selector
+is resolved at load time like any other named model.
 
 > [!WARNING]
 > **Constraint**
 >
-> `title_model` cannot be combined with `first_available` model selection — the combination is rejected at validation time.
+> A `first_available` selector cannot itself set `title_model` — the
+> combination is rejected at validation time. A selector defined in the
+> `models` stanza can still be used as the `title_model` reference.
 
 ## Delegating Session Compaction
 
@@ -447,7 +449,9 @@ The value can be a named entry from the `models` stanza or an inline
 wins, then the model-level value, then a provider-level default set in the
 `providers` section; when none is set, the primary model compacts. For an
 agent listing several models (`model: a,b`), the first listed model that sets
-a value (or whose provider sets a default) wins at that level.
+a value (or whose provider sets a default) wins at that level. The reference
+can itself be a `first_available` selector; the selector is resolved at load
+time like any other named model.
 
 ```yaml
 providers:
@@ -484,7 +488,9 @@ models:
 > [!WARNING]
 > **Constraint**
 >
-> `compaction_model` cannot be combined with `first_available` model selection — the combination is rejected at validation time.
+> A `first_available` selector cannot itself set `compaction_model` — the
+> combination is rejected at validation time. A selector defined in the
+> `models` stanza can still be used as the `compaction_model` reference.
 
 See [`examples/compaction_model.yaml`](https://github.com/docker/docker-agent/blob/main/examples/compaction_model.yaml)
 and [`examples/compaction_threshold.yaml`](https://github.com/docker/docker-agent/blob/main/examples/compaction_threshold.yaml)
@@ -596,11 +602,7 @@ Use a string effort level. See [OpenAI thinking budgets](../../providers/openai/
 
 Use an integer token budget or an adaptive effort setting, depending on the model. See [Anthropic thinking budgets](../../providers/anthropic/index.md#thinking-budget) for accepted values, the `max_tokens` constraint, and model restrictions.
 
-### Google Gemini 2.5
-
-Use an integer token budget. See [Gemini thinking budgets](../../providers/google/index.md#thinking-budget) for defaults, limits, and dynamic thinking.
-
-### Google Gemini 3+
+### Google Gemini
 
 Use a string effort level. See [Gemini thinking budgets](../../providers/google/index.md#thinking-budget) for supported values and examples.
 
@@ -705,8 +707,7 @@ for a complete local-server configuration.
 
 ## Custom HTTP Headers
 
-For OpenAI-compatible providers (`openai`, `github-copilot`, `mistral`, `xai`,
-`nebius`, `nvidia`, `minimax`, `baseten`, `daoxe`, `ovhcloud`, `groq`, `fireworks-ai`, `deepseek`, `cerebras`, `togetherai`, `huggingface`, `moonshotai`, `vercel`, `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `requesty`, `openrouter`, `opper`, `runcrate`, `lunaroute`, `orcarouter`, `atlascloud`, `popnow`, `cloudgpu`, `obscurify`, `hopbase`, `straitly`, `morse`, `ollama`, and any custom provider using the OpenAI API),
+For OpenAI-compatible providers (`openai`, `github-copilot`, `ollama`, any built-in OpenAI-compatible provider alias listed in the [Providers Overview](../../providers/overview/index.md), and any custom provider using the OpenAI API),
 `provider_opts.http_headers` adds arbitrary HTTP headers to every outgoing
 request:
 

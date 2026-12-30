@@ -184,6 +184,12 @@ func StartChat(ctx context.Context, req ChatRequest) (context.Context, *ChatSpan
 	}
 }
 
+// capturesContent reports whether the opt-in is on and the ctx the span
+// started under did not turn content capture off.
+func (s *ChatSpan) capturesContent() bool {
+	return !ContentCaptureOff(s.metricCtx) && IsContentCaptureEnabled()
+}
+
 // SetAttributes adds extra attributes to the span. Use for provider-specific
 // fields (openai.*, aws.bedrock.*) and for response-side attributes the
 // caller learns later.
@@ -216,7 +222,7 @@ func (s *ChatSpan) SetResponseID(id string) {
 }
 
 // AddFinishReason accumulates a finish reason. The spec defines the
-// attribute as a string array — multiple values are recorded once on End.
+// attribute as a string array â€” multiple values are recorded once on End.
 func (s *ChatSpan) AddFinishReason(reason string) {
 	if s == nil || reason == "" {
 		return
@@ -229,11 +235,9 @@ func (s *ChatSpan) AddFinishReason(reason string) {
 	s.finishReasons = append(s.finishReasons, reason)
 }
 
-// RecordUsage stores the token usage for emission as both span attributes
-// and the gen_ai.client.token.usage histogram. Callers pass raw provider
-// values; this package applies the spec-mandated Anthropic input-token sum
-// (`input_tokens` reported by Anthropic excludes cached tokens, so the
-// spec requires summing input + cache_read + cache_creation).
+// RecordUsage stores disjoint fresh input, cache-read, and cache-write token
+// counts for span attributes and the gen_ai.client.token.usage histogram.
+// Callers must exclude cached tokens from inputTokens to avoid double-counting.
 func (s *ChatSpan) RecordUsage(inputTokens, outputTokens, cacheReadInput, cacheCreationInput, reasoningOutput int64) {
 	if s == nil {
 		return
@@ -267,7 +271,7 @@ func (s *ChatSpan) MarkChunk() {
 }
 
 // RecordError marks the span as failed and stores error.type for the
-// duration metric. errType should be a short, low-cardinality string —
+// duration metric. errType should be a short, low-cardinality string â€”
 // "rate_limit", "context_length_exceeded", "auth", "network",
 // "context_canceled", or "_OTHER" as the spec-defined fallback. When
 // errType is empty, ClassifyError(err) is called to derive a value, so
@@ -283,8 +287,13 @@ func (s *ChatSpan) RecordError(err error, errType string) {
 	s.mu.Lock()
 	s.errType = errType
 	s.mu.Unlock()
-	s.span.RecordError(err)
-	s.span.SetStatus(codes.Error, err.Error())
+	if ContentCaptureOff(s.metricCtx) {
+		// A provider error can quote the request.
+		s.span.SetStatus(codes.Error, errType)
+	} else {
+		s.span.RecordError(err)
+		s.span.SetStatus(codes.Error, err.Error())
+	}
 	s.span.SetAttributes(attribute.String("error.type", errType))
 }
 
@@ -317,13 +326,8 @@ func (s *ChatSpan) End() {
 		s.span.SetAttributes(attribute.Float64(AttrResponseTimeToFirstChunk, ttfc))
 	}
 	if usageRecorded {
-		// Apply the spec-mandated Anthropic input-token math: Anthropic's
-		// API reports input_tokens excluding cache, but spec wants the
-		// inclusive total on gen_ai.usage.input_tokens.
-		spanInputTokens := usage.inputTokens
-		if s.provider == ProviderAnthropic {
-			spanInputTokens += usage.cacheReadInput + usage.cacheCreationInput
-		}
+		// The provider-independent usage buckets exclude cache tokens from input.
+		spanInputTokens := usage.inputTokens + usage.cacheReadInput + usage.cacheCreationInput
 		spanAttrs := []attribute.KeyValue{
 			attribute.Int64(AttrUsageInputTokens, spanInputTokens),
 			attribute.Int64(AttrUsageOutputTokens, usage.outputTokens),
@@ -354,7 +358,7 @@ func (s *ChatSpan) End() {
 		attribute.String(AttrProviderName, s.provider),
 	}
 	// `gen_ai.request.model` is required here by the OTel GenAI
-	// semconv but is unbounded in practice — every dated variant
+	// semconv but is unbounded in practice â€” every dated variant
 	// (e.g. `model-YYYYMMDD`) opens a new metric series. Operators
 	// concerned about backend cardinality should drop or canonicalise
 	// this label at the collector rather than at the agent, so spans
@@ -402,7 +406,7 @@ func (s *ChatSpan) End() {
 		// without double-counting cached tokens. The Anthropic spec sum
 		// (input + cache_read + cache_creation) is only applied to the
 		// span attribute `gen_ai.usage.input_tokens` per the per-provider
-		// semconv MUST clause — see span attribute emission above.
+		// semconv MUST clause â€” see span attribute emission above.
 		recordTokenMetric(TokenTypeInput, usage.inputTokens)
 		recordTokenMetric(TokenTypeOutput, usage.outputTokens)
 		recordTokenMetric(TokenTypeCacheRead, usage.cacheReadInput)

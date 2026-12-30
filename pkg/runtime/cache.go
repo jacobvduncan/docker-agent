@@ -17,7 +17,7 @@ import (
 
 // BuiltinCacheResponse is the name of the builtin stop hook that persists
 // an agent's response into its configured response cache. It is
-// auto-injected by [LocalRuntime.hooksExec] when the agent has a cache
+// auto-injected by [hookRunner.buildExecutors] when the agent has a cache
 // configured, mirroring the way [builtins.AddDate] et al. are
 // auto-injected from agent flags via [builtins.ApplyAgentDefaults].
 const BuiltinCacheResponse = "cache_response"
@@ -59,7 +59,7 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 	events EventSink,
 ) bool {
 	c := a.Cache()
-	if c == nil || promptHasAttachments(sess) {
+	if c == nil || r.skipsResponseCache(sess) {
 		return false
 	}
 	question := sess.GetLastUserMessageContent()
@@ -111,14 +111,14 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 	events.Emit(AgentInfo(a.Name(), modelID, a.Description(), a.WelcomeMessage()))
 	messageID := uuid.NewV4().String()
 	events.Emit(AgentChoice(a.Name(), sess.ID, cached, messageID))
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		MessageID: messageID,
 		Role:      chat.MessageRoleAssistant,
 		Content:   cached,
 		CreatedAt: time.Now().Format(time.RFC3339),
 		Model:     modelID,
 	}, events)
-	r.executeStopHooks(ctx, sess, a, cached, events)
+	r.hooks.stop(ctx, sess, a, cached, events)
 	return true
 }
 
@@ -161,6 +161,12 @@ func (r *LocalRuntime) cacheResponseBuiltin(ctx context.Context, in *hooks.Input
 }
 
 type responseCacheBypassKey struct{}
+
+// skipsResponseCache reports a session whose answers the text of the question
+// does not determine.
+func (r *LocalRuntime) skipsResponseCache(sess *session.Session) bool {
+	return promptHasAttachments(sess) || (r.responseCacheBypass != nil && r.responseCacheBypass(sess.ID))
+}
 
 // The response cache keys only on text, not the payloads in MultiContent.
 func promptHasAttachments(sess *session.Session) bool {

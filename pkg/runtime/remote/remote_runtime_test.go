@@ -170,6 +170,40 @@ func TestRuntime_RunStream_SubmitsOnlyNewMessages(t *testing.T) {
 	assert.Equal(t, [][]string{{"first"}, {"second"}, {"third"}}, submittedContents(client.gotMessages))
 }
 
+func TestRuntime_RunStream_SkipsSupersededAttempts(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithUserMessage("first"))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "first-attempt", Content: "partial"}))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant, MessageID: "second-attempt", RetryOf: "first-attempt", Content: "interrupted",
+	}))
+	runTurn(t, rt, sess)
+
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant, MessageID: "third-attempt", RetryOf: "first-attempt", Content: "complete",
+	}))
+	runTurn(t, rt, sess, "resume")
+
+	assert.Equal(t, [][]string{{"first", "interrupted"}, {"complete", "resume"}}, submittedContents(client.gotMessages))
+}
+
+func TestRuntime_RunStream_SkipsEmptyRetry(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithUserMessage("first"))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "first-attempt", Content: "partial"}))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant, MessageID: "second-attempt", RetryOf: "first-attempt", FinishReason: chat.FinishReasonStop,
+	}))
+	runTurn(t, rt, sess)
+	runTurn(t, rt, sess, "resume")
+
+	assert.Equal(t, [][]string{{"first"}, {"resume"}}, submittedContents(client.gotMessages))
+}
+
 // A retry adds no message: the server resumes from the history it holds.
 func TestRuntime_RunStream_RetrySubmitsNothing(t *testing.T) {
 	t.Parallel()
@@ -965,4 +999,22 @@ func TestRemoteMessageHistoryBoundsUnmatchedStreamStarts(t *testing.T) {
 	require.ErrorContains(t, history.reconcile(&api.SessionSnapshotResponse{ID: "s"}, func(agentruntime.Event) {
 		t.Fatal("overflowed history must not replay messages")
 	}), "retention limit")
+}
+
+func TestRemoteRuntime_DoesNotImplementLocalCapabilities(t *testing.T) {
+	t.Parallel()
+	var rt agentruntime.Runtime = &Runtime{}
+	_, hasSkills := rt.(agentruntime.SkillsRuntime)
+	_, hasTitleGen := rt.(agentruntime.TitleGeneratorProvider)
+	_, hasPerms := rt.(agentruntime.PermissionsProvider)
+	_, hasToolsChanged := rt.(agentruntime.ToolsChangedSubscriber)
+	_, hasElicitation := rt.(agentruntime.ElicitationRequestSubscriber)
+	_, hasThinkingLevel := rt.(agentruntime.ThinkingLevelController)
+
+	assert.False(t, hasSkills, "remote.Runtime must not implement SkillsRuntime")
+	assert.False(t, hasTitleGen, "remote.Runtime must not implement TitleGeneratorProvider")
+	assert.False(t, hasPerms, "remote.Runtime must not implement PermissionsProvider")
+	assert.False(t, hasToolsChanged, "remote.Runtime must not implement ToolsChangedSubscriber")
+	assert.False(t, hasElicitation, "remote.Runtime must not implement ElicitationRequestSubscriber")
+	assert.False(t, hasThinkingLevel, "remote.Runtime must not implement ThinkingLevelController")
 }

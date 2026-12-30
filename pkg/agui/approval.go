@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -45,7 +46,9 @@ const (
 // liveRun is a runtime and the event stream of its run. Whoever holds it owns
 // the run: the request streaming it, or the registry while it is parked.
 type liveRun struct {
-	rt     runner
+	rt runner
+	// team holds the run's toolsets: the server's, or a copy of its own.
+	team   *team.Team
 	sess   *session.Session
 	ctx    context.Context //nolint:containedctx // the run's own context, detached from the request
 	cancel context.CancelFunc
@@ -54,6 +57,10 @@ type liveRun struct {
 	elicitations *elicitations
 	// gate holds the run's model calls while it is parked.
 	gate *pauseGate
+	// state is the shared state of the run; nil when the server has none.
+	state *sharedState
+	// context is the application context the run shows to the model.
+	context *runContext
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
 }
@@ -291,10 +298,11 @@ func (a *approvals) expiredID(threadID, id string) bool {
 	return ok && slices.Contains(e.ids, id)
 }
 
-// takeAbandoned removes the interrupts of threadID that entries abandon, if
-// they expired, and returns the calls they left unanswered and the entries
-// naming no interrupt the server knows.
-func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pausedCalls, []string) {
+// abandonedOf returns the calls the expired interrupts of threadID that
+// entries abandon left unanswered, and the entries naming no interrupt the
+// server knows. The interrupts stay until dropAbandoned: a request rejected
+// later leaves them for its retry.
+func (a *approvals) abandonedOf(threadID string, entries []resumeEntry) (pausedCalls, []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.expired[threadID]
@@ -307,10 +315,24 @@ func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pause
 		}
 		unknown = append(unknown, entry.interruptID)
 	}
-	if len(unknown) < len(entries) {
-		delete(a.expired, threadID)
-	}
 	return pending, unknown
+}
+
+// dropAbandoned removes the expired interrupts of threadID that entries
+// abandon, once the request abandoning them is accepted.
+func (a *approvals) dropAbandoned(threadID string, entries []resumeEntry) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.expired[threadID]
+	if !ok {
+		return
+	}
+	for _, entry := range entries {
+		if slices.Contains(e.ids, entry.interruptID) {
+			delete(a.expired, threadID)
+			return
+		}
+	}
 }
 
 // take removes run from the registry, if it is still parked and not past its

@@ -97,8 +97,8 @@ func appendStructuredOutputTool(agentTools []tools.Tool, sess *session.Session, 
 //     normal dispatch.
 //
 // Every intercepted call gets a tool response recorded, so the history never
-// contains an orphaned tool call, and the same runtime.tool.call span and
-// tool-call metric a dispatched call would get; approval and user tool hooks
+// contains an orphaned tool call, and the same span and tool-call metric a
+// dispatched call would get; approval and user tool hooks
 // stay bypassed.
 func (r *LocalRuntime) handleStructuredOutputCalls(
 	ctx context.Context,
@@ -167,7 +167,7 @@ func (r *LocalRuntime) handleStructuredOutputCalls(
 	// Terminal: promote the validated JSON to a new final assistant message
 	// so GetLastAssistantMessageContent() and every consumer built on it
 	// (MCP, API, CLI) read the structured result.
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:      chat.MessageRoleAssistant,
 		Content:   result.Output,
 		CreatedAt: r.now().Format(time.RFC3339),
@@ -190,10 +190,10 @@ func (r *LocalRuntime) runStructuredOutputCall(
 	tool tools.Tool,
 	events EventSink,
 ) *tools.ToolCallResult {
-	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, func(ctx context.Context) (*tools.ToolCallResult, error) {
+	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, true, func(ctx context.Context) (*tools.ToolCallResult, error) {
 		return tool.Handler(ctx, tc, tools.NopRuntime{})
 	})
-	r.recordStructuredOutputResponse(sess, a, tc, tool, result, events)
+	r.recordStructuredOutputResponse(ctx, sess, a, tc, tool, result, events)
 	return result
 }
 
@@ -210,16 +210,18 @@ func (r *LocalRuntime) rejectStructuredOutputCall(
 	rejectMsg string,
 	events EventSink,
 ) {
-	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, func(context.Context) (*tools.ToolCallResult, error) {
+	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, false, func(context.Context) (*tools.ToolCallResult, error) {
 		return tools.ResultError(rejectMsg), nil
 	})
-	r.recordStructuredOutputResponse(sess, a, tc, tool, result, events)
+	r.recordStructuredOutputResponse(ctx, sess, a, tc, tool, result, events)
 }
 
 // instrumentStructuredOutputCall wraps one intercepted output call with the
-// observability the dispatcher gives regular tool calls: a runtime.tool.call
-// span carrying the same gen_ai.* and legacy attributes, opt-in
-// argument/result content capture, and exactly one RecordToolCall metric.
+// observability the dispatcher gives regular tool calls: a span carrying the
+// same gen_ai.* and legacy attributes, opt-in argument/result content
+// capture, and exactly one RecordToolCall metric. Like the dispatcher's, the
+// span is an execute_tool one only when the handler runs: a rejected call
+// gets a runtime.tool.call span, so the tool is not counted as executed.
 // It instruments only — approval and user tool hooks stay bypassed.
 //
 // Unlike the dispatcher, an IsError result counts as a failed call: for this
@@ -230,20 +232,31 @@ func (r *LocalRuntime) instrumentStructuredOutputCall(
 	sess *session.Session,
 	a *agent.Agent,
 	tc tools.ToolCall,
+	executes bool,
 	exec func(ctx context.Context) (*tools.ToolCallResult, error),
 ) *tools.ToolCallResult {
+	spanName := "runtime.tool.call"
 	attrs := []attribute.KeyValue{
-		attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
 		attribute.String(genai.AttrToolName, tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, tc.ID),
 		attribute.String(genai.AttrAgentNameRuntime, a.Name()),
 		attribute.String(genai.AttrConversationID, sess.ID),
 	}
+	if executes {
+		spanName = genai.OperationExecuteTool + " " + tc.Function.Name
+		attrs = append(attrs,
+			attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
+			attribute.String(genai.AttrAgentName, a.Name()),
+		)
+	}
 	attrs = append(attrs, genai.LegacyToolAttributes(
 		tc.Function.Name, string(tc.Type), a.Name(), sess.ID, tc.ID,
 	)...)
-	ctx, span := r.startSpan(ctx, "runtime.tool.call", trace.WithAttributes(attrs...))
+	ctx, span := r.startSpan(ctx, spanName,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attrs...),
+	)
 	defer span.End()
 
 	if genai.IsContentCaptureEnabled() && tc.Function.Arguments != "" {
@@ -283,6 +296,7 @@ func (r *LocalRuntime) instrumentStructuredOutputCall(
 // session. It deliberately bypasses the dispatcher: the internal tool needs
 // no approval and must not reach the user's tool hooks.
 func (r *LocalRuntime) recordStructuredOutputResponse(
+	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
 	tc tools.ToolCall,
@@ -296,7 +310,7 @@ func (r *LocalRuntime) recordStructuredOutputResponse(
 	if strings.TrimSpace(content) == "" {
 		content = "(no output)"
 	}
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:       chat.MessageRoleTool,
 		Content:    content,
 		ToolCallID: tc.ID,
@@ -341,13 +355,13 @@ func (r *LocalRuntime) structuredOutputStop(
 	}
 	slog.WarnContext(ctx, "Structured output failed: reminders exhausted",
 		"agent", a.Name(), "session_id", sess.ID, "max", maxStructuredOutputReminders)
-	events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeStructuredOutputFailed, errMsg))
-	r.notifyError(ctx, a, sess.ID, errMsg)
+	r.emitError(ctx, sess, ErrorCodeStructuredOutputFailed, errMsg, events)
+	r.hooks.notifyError(ctx, a, sess.ID, errMsg)
 	// The non-conforming plain-text answer is the last assistant message at
 	// this point; record an explicit termination message so
 	// GetLastAssistantMessageContent() — what parents, MCP, and the API read
 	// as the final answer — reports the failure instead of that text.
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:      chat.MessageRoleAssistant,
 		Content:   errMsg,
 		CreatedAt: r.now().Format(time.RFC3339),

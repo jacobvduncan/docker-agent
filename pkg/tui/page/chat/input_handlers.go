@@ -1,14 +1,10 @@
 package chat
 
 import (
-	"errors"
-	"log/slog"
-
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/atotto/clipboard"
 
-	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
@@ -22,16 +18,21 @@ import (
 // handleKeyPress handles keyboard input events for the chat page.
 // Returns the updated model and command. All key presses are handled (forwarded to messages if no match).
 func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar && msg.Key().Code == tea.KeyEscape {
+	if p.sidebarResize.isDragging() && msg.Key().Code == tea.KeyEscape {
 		return p, CancelSidebarDrag(p)
 	}
 	// When editing title, route keypresses to the sidebar
 	if p.sidebar.IsEditingTitle() {
 		switch msg.Key().Code {
 		case tea.KeyEnter:
+			prevEditID := p.sidebar.PendingTitleEditID()
 			newTitle := p.sidebar.CommitTitleEdit()
-			cmd := p.persistSessionTitle(newTitle)
+			editID := p.sidebar.PendingTitleEditID()
 			focusCmd := core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelEditor})
+			if editID == 0 || editID == prevEditID {
+				return p, focusCmd
+			}
+			cmd := p.persistSessionTitle(newTitle, editID)
 			return p, tea.Batch(cmd, focusCmd)
 		case tea.KeyEscape:
 			p.sidebar.CancelTitleEdit()
@@ -54,7 +55,7 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 			return p, cmd
 		}
 		// Otherwise cancel the stream (only if something is running)
-		if p.working || p.msgCancel != nil {
+		if p.run.canInterrupt() {
 			cmd := p.handleInterrupt()
 			return p, cmd
 		}
@@ -71,7 +72,7 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 
 	case key.Matches(msg, p.keyMap.ToggleSidebar):
 		p.sidebar.ToggleCollapsed()
-		cmd := p.SetSize(p.width, p.height)
+		cmd := p.SetSize(p.layout.width, p.layout.height)
 		return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 	}
 
@@ -81,16 +82,25 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 	return p, cmd
 }
 
+type titlePersistFailedMsg struct {
+	inputResult
+
+	editID      uint64
+	failedTitle string
+	err         error
+}
+
 // persistSessionTitle saves the new session title to the store
-func (p *chatPage) persistSessionTitle(newTitle string) tea.Cmd {
+func (p *chatPage) persistSessionTitle(newTitle string, editID uint64) tea.Cmd {
+	scope, application, ctx, routingID := p.inputScope, p.app, p.ctx(), p.routingID
 	return func() tea.Msg {
-		if err := p.app.UpdateSessionTitle(p.ctx(), newTitle); err != nil {
-			// Show warning if title generation is in progress
-			if errors.Is(err, app.ErrTitleGenerating) {
-				return notification.ShowMsg{Text: "Title is being generated, please wait", Type: notification.TypeWarning}
-			}
-			slog.Warn("Failed to persist session title", "title", newTitle, "error", err)
-			return nil
+		if err := application.UpdateSessionTitle(ctx, newTitle); err != nil {
+			return routeInputResult(routingID, titlePersistFailedMsg{
+				inputResult: inputResult{scope: scope},
+				editID:      editID,
+				failedTitle: newTitle,
+				err:         err,
+			})
 		}
 		return nil
 	}
@@ -117,7 +127,7 @@ func (p *chatPage) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cm
 	case TargetSidebarToggle:
 		if msg.Button == tea.MouseLeft {
 			p.sidebar.ToggleCollapsed()
-			cmd := p.SetSize(p.width, p.height)
+			cmd := p.SetSize(p.layout.width, p.layout.height)
 			return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 		}
 
@@ -216,19 +226,13 @@ func (p *chatPage) agentClickCmd(agentName string, button tea.MouseButton, mod t
 
 // handleMouseMotion handles mouse motion events.
 func (p *chatPage) handleMouseMotion(msg tea.MouseMotionMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar {
+	if p.sidebarResize.isDragging() {
 		if msg.Button == tea.MouseNone {
 			return p, CancelSidebarDrag(p)
 		}
-		if msg.Button == tea.MouseLeft {
-			delta := msg.X - p.sidebarDragStartX
-			p.sidebarDragMoved = p.sidebarDragMoved || max(delta, -delta) >= dragThreshold
-			width := max(sidebar.MinWidth, p.sidebarDropWidth(msg.X, p.appliedLayout))
-			if width != p.sidebarDragWidth {
-				p.sidebarDragWidth = width
-				cmd := p.setSize(p.width, p.height, true)
-				return p, cmd
-			}
+		if msg.Button == tea.MouseLeft && p.sidebarResize.dragMotion(msg.X, p.layout.applied, p.sidebar.ClampWidth) {
+			cmd := p.setSize(p.layout.width, p.layout.height, true)
+			return p, cmd
 		}
 		return p, nil
 	}
@@ -266,11 +270,11 @@ func (p *chatPage) handleMouseMotion(msg tea.MouseMotionMsg) (layout.Model, tea.
 // Release is broadcast to all scrollable components so that a scrollbar drag
 // that ends outside the component's bounds still terminates correctly.
 func (p *chatPage) handleMouseRelease(msg tea.MouseReleaseMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar {
+	if p.sidebarResize.isDragging() {
 		if msg.Button != tea.MouseLeft && msg.Button != tea.MouseNone {
 			return p, nil
 		}
-		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.appliedLayout))
+		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.layout.applied))
 		return p, tea.Batch(drop, p.SetScrollbarPointer(msg.X, msg.Y), p.updateSidebarGrip(msg.X, msg.Y))
 	}
 

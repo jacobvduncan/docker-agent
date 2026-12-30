@@ -90,6 +90,28 @@ jobs:
             echo "tested=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # The main ruleset also requires signatures, but only blocks at merge time and
+  # leaves `gate` green. Nothing else checks the DCO sign-off.
+  commits:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Signatures and DCO sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/ci-check-commits.sh
+
   lint:
     needs: changes
     if: needs.changes.outputs.tested != 'true'
@@ -104,29 +126,25 @@ jobs:
         with:
           cache-name: test-linux
           save: 'false'
-          task: 'false'
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.14.0
-
-      # The rest of `task lint`: project cops and go.mod tidiness.
-      - name: Project cops
-        run: go run ./lint .
-
-      - name: go mod tidy
-        run: go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum are not tidy' && exit 1)
+          skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Shell scripts
         run: |
           shellcheck scripts/*.sh
+          ./scripts/ci-check-commits-test.sh
           ./scripts/ci-report-failures-test.sh
+          ./scripts/test-env-test.sh
           ./scripts/test-race-ci-test.sh
           ./scripts/models-delta-test.sh
+          ./scripts/ci-image-test.sh
 
       - name: GitHub Actions
-        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
         with:
           version: 1.7.12
           fail-on-error: true
@@ -138,7 +156,7 @@ jobs:
       # Static security audit of workflows and composite actions; config in
       # .github/zizmor.yml. Findings at low severity and above fail the job.
       - name: zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
           annotations: true
@@ -150,6 +168,28 @@ jobs:
 
       - name: Workflow invariants
         run: ./scripts/workflow-lint.sh
+
+  lint-cops:
+    needs: changes
+    if: needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
+        with:
+          cache-name: test-linux
+          save: 'false'
+          task: 'false'
+
+      - name: Project cops
+        run: go run ./lint .
+
+      - name: go mod tidy
+        run: go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum are not tidy' && exit 1)
 
   test-linux:
     needs: changes
@@ -195,17 +235,12 @@ jobs:
 
       - uses: $/.github/actions/setup-go
 
-      # Real-time scanning of every compiled object and test binary is the
-      # dominant I/O cost on hosted Windows runners.
-      - name: Exclude build paths from Defender
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (go env GOROOT), (go env GOPATH), (go env GOCACHE), (go env GOMODCACHE))
-          Add-MpPreference -ExclusionPath $paths
-          Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
+      - name: Test (OS-sensitive packages on PR)
+        if: github.event_name == 'pull_request'
+        run: task test-windows-pr
 
-      - name: Test
+      - name: Test (full suite)
+        if: github.event_name != 'pull_request'
         run: task test-ci
 
       - name: Upload test report
@@ -233,8 +268,35 @@ jobs:
       - name: Plan storage build tags
         run: task check-plan-cross
 
+      - name: Optional build-tag variants
+        run: task check-tag-variants
+
+  test-wasm-js:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
+
       - name: WASM runtime, tools and providers
         run: task test-wasm-js
+
+  test-wasm-bridge:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
 
       - uses: $/.github/actions/setup-binaryen
 
@@ -257,7 +319,7 @@ jobs:
           cache-name: test-linux
           save: 'false'
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: sdk/typescript/.nvmrc
           package-manager-cache: false
@@ -287,14 +349,16 @@ jobs:
           cache-name: test-linux
           save: 'false'
           task: 'false'
+          build-cache: 'false'
 
       - name: Check licenses
         run: |
           go install github.com/google/go-licenses@v1.6.0
           go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause,ISC --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
 
-  # setup-go saves only on main. Refresh the test caches when merge-queue
-  # validation skips their jobs, without running tests again.
+  # setup-go and golangci-lint-action save caches only on main. Refresh the
+  # test, cross-compile, WASM, and lint caches when merge-queue validation skips
+  # their jobs, without running tests again.
   warm-cache:
     needs: changes
     if: needs.changes.outputs.tested == 'true'
@@ -302,10 +366,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: test-linux
+            os: ubuntu-latest
             cache-name: test-linux
-          - os: windows-latest
+            save: 'true'
+            task: 'false'
+          - name: test-windows
+            os: windows-latest
             cache-name: test-windows
+            save: 'true'
+            task: 'false'
+          - name: cross-compile
+            os: ubuntu-latest
+            cache-name: cross-compile
+            save: 'true'
+            task: 'true'
+          - name: test-wasm-js
+            os: ubuntu-latest
+            cache-name: test-wasm-js
+            save: 'true'
+            task: 'true'
+          - name: test-wasm-bridge
+            os: ubuntu-latest
+            cache-name: test-wasm-bridge
+            save: 'true'
+            task: 'true'
+          - name: lint
+            os: ubuntu-latest
+            cache-name: test-linux
+            save: 'false'
+            task: 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -316,24 +406,38 @@ jobs:
       - uses: $/.github/actions/setup-go
         with:
           cache-name: ${{ matrix.cache-name }}
-          task: 'false'
-
-      - if: runner.os == 'Windows'
-        name: Exclude build paths from Defender
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (go env GOROOT), (go env GOPATH), (go env GOCACHE), (go env GOMODCACHE))
-          Add-MpPreference -ExclusionPath $paths
+          save: ${{ matrix.save }}
+          task: ${{ matrix.task }}
 
       - name: Compile packages
+        if: matrix.name == 'test-linux' || matrix.name == 'test-windows'
         run: go build ./...
 
       - name: Compile tests
+        if: matrix.name == 'test-linux' || matrix.name == 'test-windows'
         shell: bash
         env:
           TEST_OUTPUT: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}
-        run: go test -c -o "$TEST_OUTPUT" ./...
+        run: go test -ldflags="-w" -c -o "$TEST_OUTPUT" ./...
+
+      - name: Warm cross-compile cache
+        if: matrix.name == 'cross-compile'
+        run: task warm-cross-cache
+
+      - name: Warm WASM JS cache
+        if: matrix.name == 'test-wasm-js'
+        run: task warm-wasm-js-cache
+
+      - name: Warm WASM bridge cache
+        if: matrix.name == 'test-wasm-bridge'
+        run: task warm-wasm-bridge-cache
+
+      - name: Warm golangci-lint cache
+        if: matrix.name == 'lint'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.14.0
+          skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
   # Race detector on main only: it is several times slower than `task test`
   # and must not sit on the PR critical path. Not needed by `gate`.
@@ -352,7 +456,8 @@ jobs:
         run: task test-race-ci
 
   # Non-blocking triage for test failures on the canonical repository's main
-  # branch. cross-compile orders this after all test jobs but is not reported.
+  # branch. cross-compile, test-wasm-js and test-wasm-bridge order this after
+  # all test jobs but are not reported.
   report-main-failures:
     if: >-
       always() &&
@@ -362,7 +467,7 @@ jobs:
       (needs.test-linux.result == 'failure' ||
        needs.test-windows.result == 'failure' ||
        needs.test-race.result == 'failure')
-    needs: [ test-linux, test-windows, test-race, cross-compile ]
+    needs: [ test-linux, test-windows, test-race, cross-compile, test-wasm-js, test-wasm-bridge ]
     permissions:
       contents: read
       actions: read
@@ -388,13 +493,13 @@ jobs:
 
   # Builds the image and the sandbox template, on Build Cloud whenever the run
   # can authenticate to Docker Hub: both platforms natively on one runner.
-  # main, v* tags and `image_mode: auto` dispatches on main push by digest,
-  # untagged; every other run builds into the cache only. Runs that cannot
-  # authenticate (PRs from forks, PRs opened by Dependabot and other bots
+  # main, v* tags and `image_mode: auto` dispatches on main push to the internal
+  # `:ci-staging` tag; every other run builds into the cache only. Runs that
+  # cannot authenticate (PRs from forks, PRs opened by Dependabot and other bots
   # running with a read-only token, CI in a fork of this repo) fall back to a
   # plain builder on the runner, linux/amd64 only, nothing pushed, so the
-  # Dockerfile is still exercised. Not gated on the test jobs: nothing
-  # user-visible moves until `publish`.
+  # Dockerfile is still exercised. Not gated on the test jobs: the public tags
+  # only move in `publish`.
   image:
     needs: changes
     if: >-
@@ -431,48 +536,7 @@ jobs:
                   (inputs.image_mode == '' || inputs.image_mode == 'auto'))) && 'true' || 'false' }}
           # Empty on fork PRs, Dependabot PRs and in forks of this repo.
           CONNECTION_ID: ${{ vars.DOCKERHUB_OIDC_CONNECTION_ID }}
-        run: |
-          # Build Cloud needs the Hub OIDC connection id and an OIDC token; the
-          # token endpoint is only exposed when id-token: write was granted.
-          if [[ -n "$CONNECTION_ID" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
-            builder=cloud
-          elif [[ "$PUBLISH" == true ]]; then
-            echo "publishing requires Build Cloud: DOCKERHUB_OIDC_CONNECTION_ID or the OIDC token is unavailable" >&2
-            exit 1
-          else
-            builder=local
-            echo "::notice::Build Cloud unavailable for this run; building linux/amd64 on the runner"
-          fi
-          echo "builder=$builder" >> "$GITHUB_OUTPUT"
-
-          if [[ "$PUBLISH" == true ]]; then
-            {
-              echo "publish=true"
-              echo "image-outputs=type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"
-              echo "template-outputs=type=image,name=${TEMPLATE},push-by-digest=true,name-canonical=true,push=true"
-              echo "provenance=mode=max"
-              echo "git-tag=${GITHUB_REF_NAME}"
-              echo "git-commit=${GITHUB_SHA}"
-              # Build records are useful on PRs; skip the upload for release builds.
-              echo "record-upload=false"
-            } >> "$GITHUB_OUTPUT"
-          else
-            {
-              echo "publish=false"
-              echo "image-outputs=type=cacheonly"
-              echo "template-outputs=type=cacheonly"
-              echo "provenance=false"
-              echo "git-tag=pr"
-              echo "git-commit=dev"
-              # A read-only token (the local case) cannot upload the record artifact.
-              echo "record-upload=$([[ "$builder" == cloud ]] && echo true || echo false)"
-            } >> "$GITHUB_OUTPUT"
-          fi
-          if [[ "$builder" == cloud ]]; then
-            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
-          else
-            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
-          fi
+        run: ./scripts/ci-image-mode.sh
 
       - if: steps.mode.outputs.builder == 'cloud'
         uses: $/.github/actions/setup-buildx
@@ -526,6 +590,9 @@ jobs:
           context: .
           target: template
           platforms: ${{ steps.mode.outputs.platforms }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           load: false
           github-token: ''
           sbom: ${{ steps.mode.outputs.publish }}
@@ -538,7 +605,7 @@ jobs:
   # Single required status check; see the header comment.
   gate:
     if: always()
-    needs: [ changes, lint, test-linux, test-windows, cross-compile, typescript, licenses, image ]
+    needs: [ changes, commits, lint, lint-cops, test-linux, test-windows, cross-compile, test-wasm-js, test-wasm-bridge, typescript, licenses, image ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -555,9 +622,11 @@ jobs:
 
   # Moves tags onto the digests pushed by `image` once the gate is green. On
   # main only edge moves; on a v* tag the version tag and the floating latest
-  # tag that sandboxes pull by default.
+  # tag that sandboxes pull by default. `!cancelled()` replaces the implicit
+  # `success()`, which is false when the merge queue already ran the tests and
+  # they are skipped here.
   publish:
-    if: needs.image.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.image.result == 'success' && needs.image.outputs.publish == 'true' }}
     needs: [ gate, image ]
     permissions:
       contents: read
@@ -570,6 +639,10 @@ jobs:
       IMAGE_DIGEST: ${{ needs.image.outputs.image-digest }}
       TEMPLATE_DIGEST: ${{ needs.image.outputs.template-digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # imagetools talks to the registry directly; no builder needed.
       - uses: $/.github/actions/setup-buildx
         with:
@@ -585,26 +658,7 @@ jobs:
             type=semver,pattern={{version}}
             type=edge
 
-      - name: Tag image
+      - name: Move the tags
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          : "${IMAGE_DIGEST:?image produced no digest}"
-          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          args=()
-          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
-          docker buildx imagetools create "${args[@]}" "${IMAGE}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
-
-      - name: Tag template
-        run: |
-          : "${TEMPLATE_DIGEST:?image produced no template digest}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            tags=(-t "${TEMPLATE}:${version}" -t "${TEMPLATE}:latest")
-          else
-            version=edge
-            tags=(-t "${TEMPLATE}:edge")
-          fi
-          docker buildx imagetools create "${tags[@]}" "${TEMPLATE}@${TEMPLATE_DIGEST}"
-          docker buildx imagetools inspect "${TEMPLATE}:${version}"
+        run: ./scripts/ci-publish-images.sh

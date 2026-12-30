@@ -100,6 +100,20 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, body, r
 
 // doRequestWithTimeout performs an HTTP request with explicit timeout category
 func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint string, body, result any, timeoutCategory string) error {
+	u := *c.baseURL
+	// Keep an endpoint's query string out of the path: path.Join would escape
+	// the "?" into the path and drop the query.
+	endpointPath, endpointQuery, _ := strings.Cut(endpoint, "?")
+	u.Path = path.Join(u.Path, endpointPath)
+	u.RawQuery = endpointQuery
+
+	return c.doURLWithTimeout(ctx, method, &u, body, result, timeoutCategory)
+}
+
+// doURLWithTimeout performs an HTTP request against an already built URL.
+// Callers that escape path segments themselves must use it instead of
+// doRequestWithTimeout, which takes an unescaped endpoint.
+func (c *Client) doURLWithTimeout(ctx context.Context, method string, u *url.URL, body, result any, timeoutCategory string) error {
 	var reqBody io.Reader
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
@@ -108,13 +122,6 @@ func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint stri
 		}
 		reqBody = bytes.NewReader(jsonBody)
 	}
-
-	u := *c.baseURL
-	// Keep an endpoint's query string out of the path: path.Join would escape
-	// the "?" into the path and drop the query.
-	endpointPath, endpointQuery, _ := strings.Cut(endpoint, "?")
-	u.Path = path.Join(u.Path, endpointPath)
-	u.RawQuery = endpointQuery
 
 	// Apply per-request timeout based on category
 	timeout := c.timeoutFor(timeoutCategory)
@@ -463,8 +470,19 @@ func (c *Client) ResumeElicitation(ctx context.Context, sessionID string, action
 
 // UpdateSessionTitle updates the title of a session
 func (c *Client) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	_, err := c.UpdateSessionTitleWithState(ctx, sessionID, title)
+	return err
+}
+
+// UpdateSessionTitleWithState updates the title of a session and returns the
+// server's committed title metadata (including monotonic title version).
+func (c *Client) UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (api.UpdateSessionTitleResponse, error) {
 	req := api.UpdateSessionTitleRequest{Title: title}
-	return c.doRequest(ctx, http.MethodPatch, "/api/sessions/"+sessionID+"/title", req, nil)
+	var resp api.UpdateSessionTitleResponse
+	if err := c.doRequest(ctx, http.MethodPatch, "/api/sessions/"+sessionID+"/title", req, &resp); err != nil {
+		return api.UpdateSessionTitleResponse{}, err
+	}
+	return resp, nil
 }
 
 // GetAgentToolCount returns the number of tools available for an agent.
@@ -472,8 +490,8 @@ func (c *Client) GetAgentToolCount(ctx context.Context, agentFilename, agentName
 	var resp struct {
 		AvailableTools int `json:"available_tools"`
 	}
-	endpoint := fmt.Sprintf("/api/agents/%s/%s/tools/count", url.PathEscape(agentFilename), url.PathEscape(agentName))
-	err := c.doRequest(ctx, http.MethodGet, endpoint, nil, &resp)
+	u := c.baseURL.JoinPath("api", "agents", url.PathEscape(agentFilename), url.PathEscape(agentName), "tools", "count")
+	err := c.doURLWithTimeout(ctx, http.MethodGet, u, nil, &resp, "crud")
 	if err != nil {
 		return 0, err
 	}
@@ -799,6 +817,7 @@ func (c *Client) AddSummary(ctx context.Context, sessionID string, item session.
 		Tokens:         item.FirstKeptEntry,
 		FirstKeptEntry: item.FirstKeptEntry,
 		Cost:           item.Cost,
+		Unpriced:       item.Unpriced,
 		Model:          item.Model,
 		Usage:          item.Usage,
 	}

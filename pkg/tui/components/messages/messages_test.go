@@ -70,7 +70,7 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	}
 	m := newEditor("draft")
 	_, _ = m.Update(tea.PasteMsg{Content: " text"})
-	before := m.inlineEditTextarea.View()
+	before := m.inlineEdit.textarea.View()
 
 	theme := styles.DefaultTheme()
 	theme.Colors.TextPrimary = "#123456"
@@ -78,11 +78,11 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	styles.ApplyTheme(theme)
 	_, _ = m.Update(tuimessages.ThemeChangedMsg{})
 
-	require.Equal(t, "draft text", m.inlineEditTextarea.Value())
-	want := newEditor("draft text").inlineEditTextarea.View()
+	require.Equal(t, "draft text", m.inlineEdit.textarea.Value())
+	want := newEditor("draft text").inlineEdit.textarea.View()
 	require.NotEqual(t, want, before)
 	require.Equal(t, ansi.Strip(before), ansi.Strip(want))
-	assert.Equal(t, want, m.inlineEditTextarea.View())
+	assert.Equal(t, want, m.inlineEdit.textarea.View())
 }
 
 func TestViewDoesNotWrapWideLines(t *testing.T) {
@@ -1374,18 +1374,23 @@ func TestRepliesHaveNoAgentBadge(t *testing.T) {
 	m.AppendReasoning("developer", "Analyzing the request...")
 	m.AppendToLastMessage("developer", "Fixed it.")
 
-	require.Len(t, m.messages, 5)
+	require.Equal(t, 1, m.MessageTypeCount(types.MessageTypeAssistantReasoningBlock))
+	require.Equal(t, 1, m.MessageTypeCount(types.MessageTypeToolCall))
+	assert.NotContains(t, ansi.Strip(m.View()), "─►")
+	var block *reasoningblock.Model
 	for i, msg := range m.messages {
 		view := ansi.Strip(m.views[i].View())
 		switch msg.Type {
 		case types.MessageTypeAssistant, types.MessageTypeAssistantReasoningBlock:
+			if msg.Type == types.MessageTypeAssistantReasoningBlock {
+				block = m.views[i].(*reasoningblock.Model)
+			}
 			assert.NotContains(t, view, msg.Sender, "reply from %s must not render an agent badge", msg.Sender)
 		case types.MessageTypeToolCall:
 			assert.Contains(t, flatten(view), "root calls developer", "the transfer keeps its agent badges")
 		}
 	}
-	block, ok := m.views[3].(*reasoningblock.Model)
-	require.True(t, ok)
+	require.NotNil(t, block)
 	assert.True(t, strings.HasPrefix(strings.TrimSpace(ansi.Strip(block.View())), "Thinking"))
 }
 
@@ -1408,13 +1413,15 @@ func TestTransferInsideCollapsedReasoningStaysVisible(t *testing.T) {
 	m.AppendToLastMessage("developer", "Fixed it.")
 	m.AddToolResult(&runtime.ToolCallResponseEvent{ToolCallID: "call_transfer", Response: "done"}, types.ToolStatusCompleted)
 
-	require.Len(t, m.messages, 2)
+	require.Equal(t, 1, m.MessageTypeCount(types.MessageTypeAssistantReasoningBlock))
+	require.Equal(t, 1, m.MessageTypeCount(types.MessageTypeAssistant))
+	assert.NotContains(t, ansi.Strip(m.View()), "─►")
 	block, ok := m.views[0].(*reasoningblock.Model)
 	require.True(t, ok)
 	block.SetExpanded(false)
 	require.True(t, block.HasToolCall("call_transfer"))
 	assert.Contains(t, flatten(ansi.Strip(block.View())), "root calls developer")
-	assert.NotContains(t, ansi.Strip(m.views[1].View()), "developer", "the sub-agent reply has no badge")
+	assert.NotContains(t, ansi.Strip(m.views[m.lastOrdinarySource()].View()), "developer", "the sub-agent reply has no badge")
 }
 
 func TestLoadFromSessionRepliesHaveNoAgentBadge(t *testing.T) {
@@ -1563,22 +1570,22 @@ func TestKeyGAndGDuringInlineEdit(t *testing.T) {
 
 	// Start inline edit
 	m.StartInlineEdit(0, 0, "test")
-	require.Equal(t, 0, m.inlineEditMsgIndex, "should be in inline edit mode")
+	require.Equal(t, 0, m.inlineEdit.msgIndex, "should be in inline edit mode")
 
-	initialValue := m.inlineEditTextarea.Value()
+	initialValue := m.inlineEdit.textarea.Value()
 	initialOffset := m.scrollOffset
 
 	// 'g' should be forwarded to textarea, not trigger scroll
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'g', Text: "g"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "g", "g should be typed into textarea during inline edit")
-	assert.NotEqual(t, initialValue, m.inlineEditTextarea.Value(), "textarea value should change")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "g", "g should be typed into textarea during inline edit")
+	assert.NotEqual(t, initialValue, m.inlineEdit.textarea.Value(), "textarea value should change")
 
 	// Scroll offset should not change
 	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
 
 	// 'G' should also be forwarded to textarea
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'G', Text: "G"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "G", "G should be typed into textarea during inline edit")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "G", "G should be typed into textarea during inline edit")
 	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
 }
 
@@ -1883,7 +1890,7 @@ func TestAppendAssistantMediaDifferentAgentStartsNewMessage(t *testing.T) {
 	require.Equal(t, 2, m.MessageTypeCount(types.MessageTypeAssistant),
 		"another agent's media must not be attached to the previous agent's message")
 	assert.Empty(t, m.messages[1].AssistantMedia)
-	assert.Equal(t, "researcher", m.messages[2].Sender)
+	assert.Equal(t, "researcher", m.lastMessage().Sender)
 }
 
 func TestAppendAssistantMediaEmptyIsNoOp(t *testing.T) {

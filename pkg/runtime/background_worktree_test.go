@@ -92,7 +92,7 @@ agents:
 	require.NoError(t, err)
 	rt, err := NewLocalRuntime(t.Context(), tm, WithWorkingDir(dir), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.worktreeRoot = t.TempDir()
+	rt.delegation.worktreeRoot = t.TempDir()
 	t.Cleanup(func() {
 		require.NoError(t, rt.Close())
 		require.NoError(t, tm.Dispose(context.WithoutCancel(t.Context())))
@@ -134,13 +134,13 @@ func TestBackgroundWorktreeIsolationAndMerge(t *testing.T) {
 			require.NoError(t, rt.sessionStore.UpdateSession(t.Context(), parent))
 			ids := make([]string, 0, 2)
 			for _, name := range []string{"first", "second"} {
-				result, err := rt.bgAgents.HandleRun(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: fmt.Sprintf(`{"agent":%q,"task":"implement your file","worktree":true}`, name)}})
+				result, err := rt.delegation.bgAgents.HandleRun(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: fmt.Sprintf(`{"agent":%q,"task":"implement your file","worktree":true}`, name)}})
 				require.NoError(t, err)
 				require.False(t, result.IsError, result.Output)
 				ids = append(ids, parseBackgroundTaskID(t, result.Output))
 			}
 			args, _ := json.Marshal(agenttool.WaitBackgroundAgentsArgs{TaskIDs: ids, Timeout: 30})
-			result, err := rt.bgAgents.HandleWait(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}})
+			result, err := rt.delegation.bgAgents.HandleWait(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}})
 			require.NoError(t, err)
 			var joined struct {
 				AllDone bool `json:"all_done"`
@@ -316,11 +316,11 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	responseCache.Store("Please proceed.", "cached")
 	agent.WithCache(responseCache)(originalAgent)
 	parent := session.New(session.WithWorkingDir(dir), session.WithSafetyPolicy(session.SafetyPolicyStrict))
-	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
+	workspace, child, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
 	require.NoError(t, err)
-	wt, child := workspace.tree, workspace.runtime
+	wt := workspace.tree
 	t.Cleanup(func() {
-		closeWorktreeRuntime(context.WithoutCancel(t.Context()), child)
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), child, true)
 		require.NoError(t, wt.Remove(context.WithoutCancel(t.Context())))
 	})
 	assert.Same(t, rt.currentBudget(), child.currentBudget())
@@ -328,13 +328,13 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	assert.Same(t, responseCache, originalAgent.Cache())
 	nested := child.RunAgent(t.Context(), agenttool.RunParams{})
 	assert.Contains(t, nested.ErrMsg, "nested background agents")
-	assert.NotSame(t, rt.hooksRegistry, child.hooksRegistry)
+	assert.NotSame(t, rt.hooks.registry, child.hooks.registry)
 	assert.NotSame(t, rt.steerQueue, child.steerQueue)
 	assert.Equal(t, wt.Dir, child.workingDir)
 	assert.Equal(t, dir, rt.workingDir)
 	harnessAgent := agent.New("harness", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
 	events := make(chan Event, 1)
-	assert.Equal(t, turnEndReasonError, child.runHarnessAgent(t.Context(), session.New(), harnessAgent, NewChannelSink(events)))
+	assert.Equal(t, turnEndReasonError, child.runHarnessAgent(t.Context(), session.New(), harnessAgent, nil, NewChannelSink(events)))
 	assert.IsType(t, &ErrorEvent{}, <-events)
 	assert.Equal(t, "root", rt.currentAgentName())
 	assert.Equal(t, "first", child.currentAgentName())
@@ -370,14 +370,14 @@ func TestBackgroundWorktreeSetupPrecedesToolConstruction(t *testing.T) {
             printf 'secret' > secret.txt
             printf '{"hook_specific_output":{"hook_event_name":"worktree_create","additional_context":"setup context"}}'
 `)
-	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: session.New(session.WithWorkingDir(dir))})
+	workspace, isolated, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: session.New(session.WithWorkingDir(dir))})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		closeWorktreeRuntime(context.WithoutCancel(t.Context()), workspace.runtime)
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), isolated, true)
 		require.NoError(t, workspace.tree.Remove(context.WithoutCancel(t.Context())))
 	})
 	assert.Equal(t, "setup context", workspace.instructions)
-	a := workspace.runtime.CurrentAgent()
+	a := isolated.CurrentAgent()
 	toolsList, err := a.Tools(t.Context())
 	require.NoError(t, err)
 	for _, tool := range toolsList {
@@ -413,16 +413,16 @@ func TestBackgroundWorktreeReturnsElicitationDecline(t *testing.T) {
 	rt := loadWorktreeRuntime(t, dir, map[string]provider.Provider{
 		"root": &mockProvider{id: "test/mock-model"}, "first": &mockProvider{id: "test/mock-model"}, "second": &mockProvider{id: "test/mock-model"},
 	}, "")
-	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: session.New(session.WithWorkingDir(dir))})
+	workspace, isolated, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: session.New(session.WithWorkingDir(dir))})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		closeWorktreeRuntime(context.WithoutCancel(t.Context()), workspace.runtime)
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), isolated, true)
 		require.NoError(t, workspace.tree.Remove(context.WithoutCancel(t.Context())))
 	})
-	result, err := workspace.runtime.requestElicitation(t.Context(), elicitationSpec{sessionID: "child", message: "choose an option"})
+	result, err := isolated.requestElicitation(t.Context(), elicitationSpec{sessionID: "child", message: "choose an option"})
 	require.NoError(t, err)
 	assert.Equal(t, tools.ElicitationActionDecline, result.Action)
-	notes := workspace.runtime.elicitationDeclines.drain("child")
+	notes := isolated.elicitation.drainDeclines("child")
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "choose an option")
 }
@@ -471,12 +471,12 @@ func TestBackgroundWorktreeRepeatedAgentAndBlockingDelegation(t *testing.T) {
 	require.NoError(t, rt.sessionStore.UpdateSession(t.Context(), parent))
 	ids := make([]string, 2)
 	for i := range ids {
-		result, err := rt.bgAgents.HandleRun(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"agent":"first","task":"delegate work","worktree":true}`}})
+		result, err := rt.delegation.bgAgents.HandleRun(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"agent":"first","task":"delegate work","worktree":true}`}})
 		require.NoError(t, err)
 		ids[i] = parseBackgroundTaskID(t, result.Output)
 	}
 	args, _ := json.Marshal(agenttool.WaitBackgroundAgentsArgs{TaskIDs: ids, Timeout: 30})
-	result, err := rt.bgAgents.HandleWait(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}})
+	result, err := rt.delegation.bgAgents.HandleWait(t.Context(), parent, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}})
 	require.NoError(t, err)
 	var joined struct {
 		AllDone bool                                        `json:"all_done"`
@@ -591,25 +591,24 @@ func TestBackgroundWorktreeDescendantsKeepIsolationInstructions(t *testing.T) {
 		)), nil
 	})(first)
 	parent := session.New(session.WithWorkingDir(dir), session.WithAttachedFiles([]string{attachment}))
-	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
+	workspace, isolated, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		closeWorktreeRuntime(context.WithoutCancel(t.Context()), workspace.runtime)
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), isolated, true)
 		require.NoError(t, workspace.tree.Remove(context.WithoutCancel(t.Context())))
 	})
-	other, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
+	other, otherRuntime, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{AgentName: "first", ParentSession: parent})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		closeWorktreeRuntime(context.WithoutCancel(t.Context()), other.runtime)
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), otherRuntime, true)
 		require.NoError(t, other.tree.Remove(context.WithoutCancel(t.Context())))
 	})
-	isolated := workspace.runtime
 	caller := isolated.CurrentAgent()
 	child := newSubSession(parent, SubSessionConfig{AgentName: "first", workspace: workspace, PinAgent: true, NonInteractive: true}, caller)
 	sink := EventSinkFunc(func(Event) {})
 	args, err := json.Marshal(map[string]string{"agent": "second", "task": "Inspect " + sourcePath})
 	require.NoError(t, err)
-	transferred, err := isolated.handleTaskTransfer(t.Context(), child, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, caller)
+	transferred, err := isolated.delegation.handleTaskTransfer(t.Context(), child, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, caller)
 	require.NoError(t, err)
 	require.False(t, transferred.IsError, transferred.Output)
 	forked, err := isolated.RunSkillFork(t.Context(), child, skillstool.RunSkillArgs{Name: "nested"}, sink)
@@ -623,7 +622,7 @@ func TestBackgroundWorktreeDescendantsKeepIsolationInstructions(t *testing.T) {
 		}
 	}
 	require.NotNil(t, forkSession)
-	transferred, err = isolated.handleTaskTransfer(t.Context(), forkSession, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, caller)
+	transferred, err = isolated.delegation.handleTaskTransfer(t.Context(), forkSession, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, caller)
 	require.NoError(t, err)
 	require.False(t, transferred.IsError, transferred.Output)
 	require.Len(t, prompts, 3)
@@ -657,9 +656,9 @@ func TestBackgroundWorktreeDescendantsKeepIsolationInstructions(t *testing.T) {
 		assert.Contains(t, prompt, attachment)
 		assert.NotContains(t, prompt, "use them as-is")
 	}
-	otherCaller := other.runtime.CurrentAgent()
+	otherCaller := otherRuntime.CurrentAgent()
 	otherChild := newSubSession(parent, SubSessionConfig{AgentName: "first", workspace: other, PinAgent: true, NonInteractive: true}, otherCaller)
-	transferred, err = other.runtime.handleTaskTransfer(t.Context(), otherChild, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, otherCaller)
+	transferred, err = otherRuntime.delegation.handleTaskTransfer(t.Context(), otherChild, tools.ToolCall{Function: tools.FunctionCall{Arguments: string(args)}}, sink, otherCaller)
 	require.NoError(t, err)
 	require.False(t, transferred.IsError, transferred.Output)
 	require.Len(t, prompts, 4)
@@ -669,7 +668,7 @@ func TestBackgroundWorktreeDescendantsKeepIsolationInstructions(t *testing.T) {
 	for _, ts := range caller.ToolSets() {
 		require.NoError(t, ts.(*tools.StartableToolSet).Start(t.Context()))
 	}
-	assert.False(t, isolated.bgAgents.HasActiveTasks())
+	assert.False(t, isolated.delegation.bgAgents.HasActiveTasks())
 }
 
 func TestBackgroundWorktreeWarningsAreNotStreamed(t *testing.T) {
@@ -684,7 +683,7 @@ func TestBackgroundWorktreeWarningsAreNotStreamed(t *testing.T) {
 	rt := loadWorktreeRuntime(t, dir, map[string]provider.Provider{"root": &mockProvider{}, "first": &mockProvider{}, "second": &mockProvider{}}, "")
 	var wt *worktree.Worktree
 	var output strings.Builder
-	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{
+	workspace, isolated, err := rt.delegation.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{
 		AgentName: "first", ParentSession: session.New(session.WithWorkingDir(dir)),
 		OnWorktree: func(tree *worktree.Worktree) { wt = tree },
 		OnContent:  func(content string) { output.WriteString(content) },
@@ -692,7 +691,10 @@ func TestBackgroundWorktreeWarningsAreNotStreamed(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, workspace)
 	require.NotNil(t, wt)
-	t.Cleanup(func() { require.NoError(t, wt.Remove(context.WithoutCancel(t.Context()))) })
+	t.Cleanup(func() {
+		closeBackgroundRuntime(context.WithoutCancel(t.Context()), isolated, true)
+		require.NoError(t, wt.Remove(context.WithoutCancel(t.Context())))
+	})
 	assert.Equal(t, []string{".worktreeinclude: skipped a file protected by .agentsignore"}, wt.Warnings)
 	assert.Empty(t, output.String())
 	assert.NoFileExists(t, filepath.Join(wt.Dir, "private.env"))

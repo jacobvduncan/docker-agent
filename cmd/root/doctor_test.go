@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/codingharness"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -73,7 +74,7 @@ func TestDoctorCommand_ReportsCredentialSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.Regexp(t, `anthropic\s+found\s+ANTHROPIC_API_KEY\s+environment`, output)
 	assert.Regexp(t, `openai\s+not set\s+OPENAI_API_KEY\s+-`, output)
-	assert.Contains(t, output, "auto -> anthropic/claude-sonnet-5")
+	assert.Contains(t, output, "auto -> anthropic/claude-sonnet-5-6")
 	assert.Contains(t, output, "No issues found.")
 	assert.NotContains(t, output, "sk-secret-value", "secret values must never be printed")
 }
@@ -120,6 +121,44 @@ func TestDoctorCommand_ChatGPTLoginSource(t *testing.T) {
 	assert.Contains(t, output, "auto -> chatgpt/gpt-5.6")
 	assert.Contains(t, output, "No issues found.")
 	assert.NotContains(t, output, "chatgpt-access-token", "secret values must never be printed")
+}
+
+func TestDoctorChatGPTEndpointCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"access_token":"stored"}`), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+	for _, tc := range []struct {
+		name, endpoint, token, wantSource string
+	}{
+		{name: "default", wantSource: "chatgpt-login"},
+		{name: "custom", endpoint: "https://custom.invalid"},
+		{name: "blank", endpoint: "https://custom.invalid", token: " "},
+		{name: "explicit", endpoint: "https://custom.invalid", token: "explicit", wantSource: "environment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &latest.Config{
+				Models: map[string]latest.ModelConfig{"model": {Provider: "chatgpt", Model: "gpt-5.2", BaseURL: tc.endpoint}},
+				Agents: []latest.AgentConfig{{Name: "root", Model: "model"}},
+			}
+			values := map[string]string{}
+			if tc.token != "" {
+				values[chatgpt.TokenEnvVar] = tc.token
+			}
+			sources := []environment.Source{
+				{Name: "environment", Provider: environment.NewMapEnvProvider(values)},
+				{Name: "chatgpt-login", Provider: environment.NewChatGPTLoginProvider()},
+			}
+			var report doctorReport
+			env := environment.NewPrefixedProvider(environment.SourceProviders(sources)...)
+			var flags doctorFlags
+			flags.checkAgentFile(t.Context(), "agent.yaml", cfg, env, sources, &report)
+			require.Len(t, report.AgentFile.Requirements, 1)
+			req := report.AgentFile.Requirements[0]
+			assert.Equal(t, tc.wantSource, req.Source)
+			assert.Equal(t, tc.wantSource != "", req.Found)
+			assert.Equal(t, tc.wantSource == "", len(report.Issues) > 0)
+		})
+	}
 }
 
 func TestDoctorCommand_ChatGPTDefaultModelWithoutLoginSuggestsSignIn(t *testing.T) {
@@ -656,6 +695,57 @@ agents:
 	assert.NotContains(t, output, "runs through a coding harness")
 }
 
+// An unusable auto model only blocks a file that may need it.
+func TestDoctorCommand_AutoModelIssueDependsOnFile(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, gateway, file string
+		ready               bool
+	}{
+		{name: "own model and harness", ready: true, file: `agents: {root: {model: local/m}, coder: {harness: {type: codex}}}`},
+		{name: "first_available", ready: true, file: `{models: {main: {first_available: [openai/gpt-5, local/m]}}, agents: {root: {model: main}}}`},
+		{name: "provider defined in the model", ready: true, file: `{models: {main: {provider: mine, model: m, base_url: "http://localhost:9999/v1", provider_opts: {api_type: openai_chatcompletions}}}, agents: {root: {model: main}}}`},
+		{name: "unknown provider", file: `{models: {main: {provider: mine, model: m, base_url: "http://localhost:9999/v1"}}, agents: {root: {model: main}}}`},
+		{name: "auto", file: `agents: {root: {model: "local/m,auto"}}`},
+		{name: "dmr compaction model with a base_url", file: `{models: {small: {provider: dmr, model: ai/qwen3, base_url: "http://127.0.0.1:12434/engines/v1"}}, agents: {root: {model: local/m, compaction_model: small}}}`},
+		{name: "routing", file: `{models: {main: {provider: local, model: m, routing: [{model: local/n, examples: [hi]}]}}, agents: {root: {model: main}}}`},
+		{name: "model picker", file: `agents: {root: {model: local/m, toolsets: [{type: model_picker, models: [dmr/ai/qwen3]}]}}`},
+		{name: "toolset model of a harness", file: `agents: {root: {model: local/m}, coder: {harness: {type: codex}, toolsets: [{type: think, model: dmr/ai/qwen3}]}}`},
+		{name: "skills", file: `agents: {root: {model: local/m, skills: true}}`},
+		{name: "hook", file: `agents: {root: {model: local/m, hooks: {pre_tool_use: [{hooks: [{type: model, model: dmr/ai/qwen3, prompt: p, schema: pre_tool_use_decision}]}]}}}`},
+		{name: "external agent", file: `agents: {root: {model: local/m, sub_agents: ["example/agent:latest"]}}`},
+		{name: "fallback without credential", file: `agents: {root: {model: local/m, fallback: {models: [openai/gpt-5]}}}`},
+		{name: "openai with a base_url", file: `{models: {main: {provider: openai, model: gpt-5, base_url: "http://localhost:9998/v1"}}, agents: {root: {model: main}}}`},
+		{name: "base_url with a missing variable", file: `{models: {main: {provider: local, model: m, base_url: "${env.MISSING_URL}/v1"}}, agents: {root: {model: main}}}`},
+		{name: "token_key of the provider", file: `{providers: {keyed: {base_url: "http://localhost:9999/v1", token_key: LOCAL_KEY}}, models: {main: {provider: keyed, model: m, base_url: "http://localhost:9998/v1"}}, agents: {root: {model: main}}}`},
+		{name: "title model without credential", file: `{models: {main: {provider: local, model: m, title_model: openai/gpt-5}}, agents: {root: {model: main}}}`},
+		{name: "gateway sign-in", gateway: "https://api.docker.com/gateway", file: `agents: {root: {model: local/m}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "agent.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+
+			output, err := executeDoctor(t, []string{"--models-gateway", tc.gateway, path},
+				withDoctorTestEnv(nil, nil, dmr.ErrNotInstalled), func(f *doctorFlags) {
+					f.loadUserConfig = func() (*userconfig.Config, error) {
+						return &userconfig.Config{Providers: map[string]latest.ProviderConfig{"local": {BaseURL: "http://localhost:9999/v1"}}}, nil
+					}
+				})
+
+			if tc.ready {
+				require.NoError(t, err, output)
+				assert.Contains(t, output, "not required: the agents in "+path+" use their own models")
+			} else {
+				require.Error(t, err)
+				assert.NotContains(t, output, "not required")
+			}
+		})
+	}
+}
+
 func TestCredentialCandidates(t *testing.T) {
 	t.Parallel()
 
@@ -673,7 +763,7 @@ func TestDoctorCommand_AutoSelectionSeesOverride(t *testing.T) {
 	))
 
 	require.NoError(t, err)
-	assert.Contains(t, output, "auto -> anthropic/claude-sonnet-5")
+	assert.Contains(t, output, "auto -> anthropic/claude-sonnet-5-6")
 }
 
 func TestDoctorCommand_ProviderJSONKeepsCanonicalEnvVar(t *testing.T) {
@@ -787,6 +877,87 @@ agents:
 	require.Error(t, err)
 	assert.Contains(t, output, "CORPORATE_KEY")
 	assert.Contains(t, output, "evaluators")
+}
+
+func TestDoctorGoogleEvaluator(t *testing.T) {
+	t.Parallel()
+	write := func(t *testing.T, choices string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(`
+evaluators:
+  risk:
+    provider: google
+    model: gemini-decision-1
+    type: choice
+    instructions: Assess risk.
+    choices: `+choices+`
+agents:
+  root:
+    model: openai/gpt-5-mini
+    hooks:
+      tool_guard:
+        - hooks:
+            - type: evaluator
+              evaluator: risk
+              evaluator_policy:
+                decisions: {unsafe: deny}
+                min_probability: 0.9
+                fallback: ask
+`), 0o600))
+		return path
+	}
+
+	t.Run("gemini key satisfies the default", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.NoError(t, err, output)
+		assert.NotContains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("missing key", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test"}, nil, nil))
+		require.Error(t, err)
+		assert.Contains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("blank keys are missing", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "}, nil, nil))
+		require.Error(t, err)
+		assert.Contains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("blank google key falls back to gemini", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.NoError(t, err, output)
+	})
+	t.Run("blank value shadows a lower-priority source", func(t *testing.T) {
+		t.Parallel()
+		for name, osEnv := range map[string]map[string]string{
+			"blank variable": {"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "},
+			"blank override": {"OPENAI_API_KEY": "test", "DOCKER_AGENT_ENV_GOOGLE_API_KEY": " "},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				osProvider := environment.NewMapEnvProvider(osEnv)
+				fileProvider := environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "from-file"})
+				output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(nil, nil, nil), func(f *doctorFlags) {
+					f.runConfig.EnvProviderForTests = environment.NewPrefixedProvider(osProvider, fileProvider)
+					f.sourcesForTests = []environment.Source{{Name: "environment", Provider: osProvider}, {Name: "env-file", Provider: fileProvider}}
+				})
+				require.Error(t, err)
+				assert.Contains(t, output, "GOOGLE_API_KEY")
+			})
+		}
+	})
+	t.Run("invalid option key", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{"--json", write(t, `{" safe": "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.Error(t, err)
+		var report doctorReport
+		require.NoError(t, json.Unmarshal([]byte(output), &report))
+		assert.Contains(t, report.Issues, `evaluators.risk: choice name " safe" is not a valid Gemini option key`)
+	})
 }
 
 func TestDoctorEvaluatorResolutionErrors(t *testing.T) {
